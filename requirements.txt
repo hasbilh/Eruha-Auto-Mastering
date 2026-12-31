@@ -1,0 +1,6 @@
+customtkinter
+matchering
+pyloudnorm
+soundfile
+numpy
+pyinstaller

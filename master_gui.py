@@ -18,13 +18,16 @@ import soundfile as sf
 from scipy.ndimage import minimum_filter1d
 from scipy.signal import resample_poly
 
+from preview_window import PreviewWindow
+from app_version import APP_VERSION
+
 # --- KONFIGURASI ---
-APP_VERSION = "0.2"
 OUTPUT_SAMPLE_RATE = 48000
 TARGET_CEILING_DB = -0.3  # true peak (dBTP); -1.0 lebih aman untuk streaming
 FFT_SIZE = 4096
 MAX_EQ_DB = 9.0
 LUFS_MIN, LUFS_MAX = -30.0, -5.0
+CEILING_MIN, CEILING_MAX = -6.0, 0.0
 
 # Limiter
 LOOKAHEAD_MS = 3.0
@@ -35,6 +38,7 @@ MAX_EXTRA_PUSH_DB = 6.0  # batas dorongan tambahan demi mengejar target LUFS
 
 PROFILE_VERSION = 2
 NO_PRESET = "-- Tidak pakai preset --"
+AUTO_ANALYZE = "-- Auto Analyze (Tanpa Referensi) --"
 AUDIO_FILETYPES = [
     ("Audio Files", "*.wav *.flac *.mp3 *.aac *.ogg *.m4a"),
     ("All Files", "*.*"),
@@ -45,6 +49,15 @@ BASE_APP_DIR = os.path.join(
 )
 DEFAULT_OUTPUT_DIR = os.path.join(BASE_APP_DIR, "Result")
 PRESETS_DIR = os.path.join(BASE_APP_DIR, "Presets")
+
+
+class ProcessingCancelled(Exception):
+  """Dipakai untuk menghentikan proses audio dengan aman."""
+
+
+def check_cancel(cancel_event):
+  if cancel_event is not None and cancel_event.is_set():
+    raise ProcessingCancelled("Proses dibatalkan pengguna.")
 
 
 # =====================================================================
@@ -77,7 +90,10 @@ def sanitize_preset_name(name):
   name = name.strip().rstrip(". ")
   reserved = {"CON", "PRN", "AUX", "NUL"}
   reserved |= {f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
-  if name.split(".")[0].upper() in reserved or name == NO_PRESET:
+  if name.split(".")[0].upper() in reserved or name in (
+      NO_PRESET,
+      AUTO_ANALYZE,
+  ):
     name = f"_{name}"
   return name
 
@@ -90,6 +106,17 @@ def parse_lufs(text):
   value = float(text)
   if not math.isfinite(value) or not LUFS_MIN <= value <= LUFS_MAX:
     raise ValueError("LUFS di luar rentang")
+  return value
+
+
+def parse_ceiling(text):
+  """Mengubah teks menjadi ceiling dBTP. Kosong -> TARGET_CEILING_DB."""
+  text = text.strip().replace(",", ".")
+  if not text:
+    return TARGET_CEILING_DB
+  value = float(text)
+  if not math.isfinite(value) or not CEILING_MIN <= value <= CEILING_MAX:
+    raise ValueError("Ceiling di luar rentang")
   return value
 
 
@@ -134,13 +161,24 @@ def _read_with_ffmpeg(path):
   if ffmpeg is None:
     raise RuntimeError(
         f"Format file '{os.path.basename(path)}' tidak bisa dibaca langsung."
-        " Taruh ffmpeg.exe di folder aplikasi, atau ubah filenya ke WAV/FLAC/MP3 terlebih dahulu."
+        " Taruh ffmpeg.exe di folder aplikasi, atau ubah filenya ke WAV/FLAC/MP3"
+        " terlebih dahulu."
     )
   with tempfile.TemporaryDirectory() as tmp_dir:
     wav_path = os.path.join(tmp_dir, "decoded.wav")
     result = subprocess.run(
-        [ffmpeg, "-nostdin", "-v", "error", "-i", path, "-vn",
-         "-c:a", "pcm_f32le", wav_path],
+        [
+            ffmpeg,
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            path,
+            "-vn",
+            "-c:a",
+            "pcm_f32le",
+            wav_path,
+        ],
         capture_output=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -201,28 +239,30 @@ def to_mid_side(data):
   return mid, side
 
 
-def compute_avg_spectrum(mono_signal, n_fft=FFT_SIZE):
+def compute_avg_spectrum(mono_signal, n_fft=FFT_SIZE, cancel_event=None):
   """Menghitung rata-rata kurva spektrum frekuensi (magnitude)."""
   hop = n_fft // 2
   window = np.hanning(n_fft)
   n_frames = max((len(mono_signal) - n_fft) // hop + 1, 1)
   acc = np.zeros(n_fft // 2 + 1, dtype=np.float64)
   for i in range(n_frames):
+    check_cancel(cancel_event)
     start = i * hop
     acc += np.abs(np.fft.rfft(mono_signal[start : start + n_fft] * window))
   return acc / n_frames + 1e-10
 
 
-def extract_reference_profile(audio_path):
+def extract_reference_profile(audio_path, cancel_event=None):
   """Mengekstrak kurva EQ (Mid/Side spectrum), rasio stereo width, dan LUFS."""
   data, sr = load_audio(audio_path)
+  check_cancel(cancel_event)
   mid, side = to_mid_side(data)
   return {
       "version": PROFILE_VERSION,
       "sample_rate": sr,
       "fft_size": FFT_SIZE,
-      "mid_spectrum": compute_avg_spectrum(mid).tolist(),
-      "side_spectrum": compute_avg_spectrum(side).tolist(),
+    "mid_spectrum": compute_avg_spectrum(mid, cancel_event=cancel_event).tolist(),
+    "side_spectrum": compute_avg_spectrum(side, cancel_event=cancel_event).tolist(),
       "width_ratio": rms(side) / rms(mid),
       "ref_lufs": measure_lufs(data, sr),
   }
@@ -269,7 +309,7 @@ def compute_eq_ratio(target_spec, ref_spec, n_fft=FFT_SIZE):
   return np.clip(smooth_curve(ratio), 1.0 / limit, limit)
 
 
-def apply_eq_curve(channel_data, ratio, n_fft=FFT_SIZE):
+def apply_eq_curve(channel_data, ratio, n_fft=FFT_SIZE, cancel_event=None):
   """Menerapkan kurva EQ berbasis STFT overlap-add."""
   hop = n_fft // 2
   window = np.hanning(n_fft)
@@ -279,6 +319,7 @@ def apply_eq_curve(channel_data, ratio, n_fft=FFT_SIZE):
   win_sq = window**2
 
   for start in range(0, len(padded) - n_fft + 1, hop):
+    check_cancel(cancel_event)
     spec = np.fft.rfft(padded[start : start + n_fft] * window)
     output[start : start + n_fft] += np.fft.irfft(spec * ratio, n=n_fft) * window
     win_sum[start : start + n_fft] += win_sq
@@ -287,19 +328,24 @@ def apply_eq_curve(channel_data, ratio, n_fft=FFT_SIZE):
   return output[n_fft : n_fft + len(channel_data)]
 
 
-def apply_profile(data, profile):
+def apply_profile(data, profile, cancel_event=None):
   """Menerapkan EQ matching (Mid/Side) dan stereo width dari profil."""
   mid, side = to_mid_side(data)
   ref_mid = np.array(profile["mid_spectrum"], dtype=np.float64)
   ref_side = np.array(profile["side_spectrum"], dtype=np.float64)
 
-  # Spektrum side dari audio (hampir) mono hanya berisi noise, jangan dipakai
   has_side = rms(side) > 1e-4 * rms(mid) and profile["width_ratio"] > 1e-4
 
-  mid = apply_eq_curve(mid, compute_eq_ratio(compute_avg_spectrum(mid), ref_mid))
+  mid = apply_eq_curve(
+      mid,
+      compute_eq_ratio(compute_avg_spectrum(mid, cancel_event=cancel_event), ref_mid),
+      cancel_event=cancel_event,
+  )
   if has_side:
     side = apply_eq_curve(
-        side, compute_eq_ratio(compute_avg_spectrum(side), ref_side)
+        side,
+        compute_eq_ratio(compute_avg_spectrum(side, cancel_event=cancel_event), ref_side),
+        cancel_event=cancel_event,
     )
 
   width_gain = np.clip(profile["width_ratio"] / (rms(side) / rms(mid)), 0.5, 2.0)
@@ -310,17 +356,17 @@ def apply_profile(data, profile):
 # =====================================================================
 # LIMITER TRUE PEAK & LOUDNESS
 # =====================================================================
-def true_peak_envelope(data, oversample=4, chunk=1 << 18, overlap=64):
+def true_peak_envelope(data, oversample=4, chunk=1 << 18, overlap=64, cancel_event=None):
   """Peak antar-sample (oversampling 4x) per sample, maksimum dari L/R."""
   n = len(data)
   env = np.empty(n, dtype=np.float64)
   for start in range(0, n, chunk):
+    check_cancel(cancel_event)
     end = min(start + chunk, n)
     a, b = max(start - overlap, 0), min(end + overlap, n)
     up = resample_poly(data[a:b], oversample, 1, axis=0)
     up = np.abs(up).max(axis=1).reshape(-1, oversample)
     peak = up.max(axis=1)
-    # Peak di antara sample i-1 dan i juga berlaku untuk sample i
     peak[1:] = np.maximum(peak[1:], up[:-1, 1:].max(axis=1))
     env[start:end] = peak[start - a : end - a]
   return np.maximum(env, np.abs(data).max(axis=1))
@@ -337,11 +383,9 @@ def limiter_gain(peak_env, ceiling, sr):
   if needed.min() >= 1.0:
     return np.ones(n)
 
-  # Tahan gain minimum selebar jendela look-ahead (+1 blok utk interpolasi)
   look = max(1, int(round(LOOKAHEAD_MS * 1e-3 * sr / CONTROL_BLOCK)))
   held = minimum_filter1d(needed, size=2 * (look + 1) + 1, mode="nearest")
 
-  # Release eksponensial
   coef = 1.0 - math.exp(-CONTROL_BLOCK / (RELEASE_MS * 1e-3 * sr))
   released = held.tolist()
   g = 1.0
@@ -351,7 +395,6 @@ def limiter_gain(peak_env, ceiling, sr):
       g = h
     released[i] = g
 
-  # Haluskan. Rata-rata tidak pernah melebihi gain yang dibutuhkan peak
   kernel = np.hanning(2 * look + 3)[1:-1]
   kernel /= kernel.sum()
   smooth = np.convolve(np.pad(released, look, mode="edge"), kernel, mode="valid")
@@ -360,21 +403,22 @@ def limiter_gain(peak_env, ceiling, sr):
   return np.interp(np.arange(n), centers, smooth)
 
 
-def finalize_loudness(data, sr, target_lufs, ceiling_db=TARGET_CEILING_DB):
-  """Mengejar target LUFS dengan true peak limiter.
-
-  Mengembalikan (audio, info) dengan info berisi angka hasil pengukuran.
-  """
+def finalize_loudness(
+    data, sr, target_lufs, ceiling_db=TARGET_CEILING_DB, cancel_event=None
+):
+  """Mengejar target LUFS dengan true peak limiter."""
   ceiling = 10 ** (ceiling_db / 20.0)
   initial_lufs = measure_lufs(data, sr)
   if not math.isfinite(initial_lufs):
     raise ValueError("Audio hening, loudness tidak bisa diukur.")
 
-  peak_env = true_peak_envelope(data)
+  check_cancel(cancel_event)
+  peak_env = true_peak_envelope(data, cancel_event=cancel_event)
   first_gain_db = gain_db = target_lufs - initial_lufs
   max_gain_db = first_gain_db + MAX_EXTRA_PUSH_DB
 
   for _ in range(8):
+    check_cancel(cancel_event)
     gain = 10 ** (gain_db / 20.0)
     curve = limiter_gain(peak_env * gain, ceiling, sr)
     out = data * (gain * curve)[:, None]
@@ -382,11 +426,9 @@ def finalize_loudness(data, sr, target_lufs, ceiling_db=TARGET_CEILING_DB):
     error = target_lufs - final_lufs
     if abs(error) <= LUFS_TOLERANCE or gain_db >= max_gain_db:
       break
-    # Makin keras limiter bekerja, makin besar dorongan yang diperlukan
     gain_db = min(gain_db + error * 1.3, max_gain_db)
 
-  # Jaring pengaman: perubahan gain bisa menggeser true peak sedikit
-  peak = float(true_peak_envelope(out).max())
+  peak = float(true_peak_envelope(out, cancel_event=cancel_event).max())
   if peak > ceiling:
     out *= ceiling / peak
     peak = ceiling
@@ -404,24 +446,31 @@ def finalize_loudness(data, sr, target_lufs, ceiling_db=TARGET_CEILING_DB):
 # =====================================================================
 # ALUR MASTERING
 # =====================================================================
-def master_with_profile(target_path, profile, target_lufs):
+def master_with_profile(
+    target_path, profile, target_lufs, ceiling_db=TARGET_CEILING_DB, cancel_event=None
+):
   """Mastering memakai preset profil."""
   data, sr = load_audio(target_path)
-  out = apply_profile(data, profile)
+  out = apply_profile(data, profile, cancel_event=cancel_event)
   if target_lufs is None:
     target_lufs = float(profile["ref_lufs"])
-  out, info = finalize_loudness(out, sr, target_lufs)
-  return out, sr, info
+  out, info = finalize_loudness(
+      out, sr, target_lufs, ceiling_db=ceiling_db, cancel_event=cancel_event
+  )
+  return data, out, sr, info
 
 
-def master_with_reference(target_path, reference_path, target_lufs):
+def master_with_reference(
+    target_path, reference_path, target_lufs, ceiling_db=TARGET_CEILING_DB, cancel_event=None
+):
   """Mastering memakai Matchering, lalu limiter milik aplikasi ini."""
+  check_cancel(cancel_event)
+  dry_data, _ = load_audio(target_path)
   with tempfile.TemporaryDirectory() as tmp_dir:
     tmp_path = os.path.join(tmp_dir, "matched.wav")
     mg.process(
         target=target_path,
         reference=reference_path,
-        # Float tanpa limiter/normalisasi: peak belum dipotong di tahap ini
         results=[
             mg.Result(
                 tmp_path, subtype="FLOAT", use_limiter=False, normalize=False
@@ -430,11 +479,61 @@ def master_with_reference(target_path, reference_path, target_lufs):
         config=mg.Config(internal_sample_rate=OUTPUT_SAMPLE_RATE),
     )
     data, sr = sf.read(tmp_path, always_2d=True)
+  check_cancel(cancel_event)
   check_audio(data, sr, os.path.basename(target_path))
   if target_lufs is None:
-    target_lufs = measure_lufs(data, sr)  # sudah disamakan ke referensi
-  out, info = finalize_loudness(data, sr, target_lufs)
-  return out, sr, info
+    target_lufs = measure_lufs(data, sr)
+  out, info = finalize_loudness(
+      data, sr, target_lufs, ceiling_db=ceiling_db, cancel_event=cancel_event
+  )
+  return dry_data, out, sr, info
+
+
+def auto_analyze_and_master(
+    target_path, target_lufs=None, ceiling_db=TARGET_CEILING_DB, cancel_event=None
+):
+  """Menganalisis audio tanpa referensi & menargetkan loudness hingga -6.0 LUFS."""
+  data, sr = load_audio(target_path)
+  mid, side = to_mid_side(data)
+  freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / sr)
+
+  mid_spec = compute_avg_spectrum(mid, cancel_event=cancel_event)
+  rms_val = rms(mid)
+  peak_val = float(np.max(np.abs(data))) + 1e-10
+  crest_db = 20.0 * math.log10(peak_val / rms_val)
+
+  freqs_safe = np.maximum(freqs, 20.0)
+  target_mid = 10.0 ** ((-3.2 * np.log2(freqs_safe / 1000.0)) / 20.0)
+  raw_ratio = target_mid / mid_spec
+  band = (freqs >= 100) & (freqs <= 10000)
+  raw_ratio = raw_ratio / np.exp(np.mean(np.log(raw_ratio[band])))
+  max_corr = 10.0 ** (3.5 / 20.0)
+  eq_ratio = np.clip(smooth_curve(raw_ratio, fraction=3), 1.0 / max_corr, max_corr)
+  mid = apply_eq_curve(mid, eq_ratio, cancel_event=cancel_event)
+
+  has_side = rms(side) > 1e-4 * rms(mid)
+  if has_side:
+    cur_w = rms(side) / rms(mid)
+    desired_w = float(np.clip(cur_w * 1.1, 0.40, 0.52))
+    side = side * float(np.clip(desired_w / cur_w, 0.8, 1.35))
+
+  out = np.stack([mid + side, mid - side], axis=1)
+
+  if target_lufs is None:
+    if crest_db < 9.5:
+      target_lufs = -6.0
+    elif crest_db < 11.5:
+      target_lufs = -7.5
+    elif crest_db < 13.5:
+      target_lufs = -8.5
+    else:
+      target_lufs = -10.0
+
+  out, info = finalize_loudness(
+      out, sr, target_lufs, ceiling_db=ceiling_db, cancel_event=cancel_event
+  )
+  info["auto_crest_db"] = crest_db
+  return data, out, sr, info
 
 
 # =====================================================================
@@ -482,13 +581,14 @@ class AutoMasterApp(ctk.CTk):
     self.status_var = tk.StringVar(value="Siap memproses lagu.")
     self.last_output_path = None
     self.loaded_profile = None
-    self.auto_lufs_text = None  # LUFS yang diisi otomatis oleh preset
-    self.confirmed_output = None  # file yang sudah disetujui untuk ditimpa
+    self.auto_lufs_text = None
+    self.confirmed_output = None
+    self.cancel_event = None
+    self.preview_window = None
 
     self._build_ui()
     self.refresh_presets()
 
-    # Worker tidak menyentuh Tk langsung, semuanya lewat antrean ini
     self._ui_queue = queue.SimpleQueue()
     self._poll_ui_queue()
 
@@ -503,7 +603,6 @@ class AutoMasterApp(ctk.CTk):
       func()
 
   def post(self, func, *args):
-    """Menjalankan func(*args) di thread utama. Aman dari thread mana pun."""
     self._ui_queue.put(lambda: func(*args))
 
   def log(self, text):
@@ -524,24 +623,33 @@ class AutoMasterApp(ctk.CTk):
     self.log_box.configure(state="disabled")
 
   def _set_busy(self, busy, run_text="MEMPROSES..."):
-    state = "disabled" if busy else "normal"
     self.btn_run.configure(
-        state=state, text=run_text if busy else "MULAI MASTERING"
+        state="normal",
+        text=run_text if busy else "PROSES & PREVIEW",
+        command=self.cancel_mastering if busy else self.start_mastering,
     )
-    self.btn_save_preset.configure(state=state)
-    self.preset_menu.configure(state=state)
+    other_state = "disabled" if busy else "normal"
+    self.btn_save_preset.configure(state=other_state)
+    self.preset_menu.configure(state=other_state)
     self._update_delete_button(busy)
-    result_state = "normal" if not busy and self.last_output_path else "disabled"
-    self.btn_open_file.configure(state=result_state)
-    self.btn_open_folder.configure(state=result_state)
     if busy:
-      self.progress.start()
+      self.progress.stop()
+      self.progress.set(0)
     else:
       self.progress.stop()
       self.progress.set(0)
 
+  def _set_progress(self, value):
+    self.progress.set(max(0.0, min(1.0, float(value))))
+
+  def cancel_mastering(self):
+    if self.cancel_event is not None:
+      self.cancel_event.set()
+      self.status_var.set("Membatalkan proses...")
+      self.btn_run.configure(state="disabled", text="MEMBATALKAN...")
+
   def _update_delete_button(self, busy=False):
-    active = not busy and self.loaded_profile is not None
+    active = not busy and isinstance(self.loaded_profile, dict)
     self.btn_delete_preset.configure(state="normal" if active else "disabled")
 
   # --- TAMPILAN ---
@@ -551,7 +659,6 @@ class AutoMasterApp(ctk.CTk):
     ).pack(anchor="w", padx=12, pady=(4, 2))
     row = ctk.CTkFrame(parent, fg_color="transparent")
     row.pack(fill="x", padx=12, pady=(0, 6))
-    # Tanpa textvariable: CustomTkinter menyembunyikan placeholder jika dipakai
     entry = ctk.CTkEntry(row, height=28, placeholder_text=placeholder)
     entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
     ctk.CTkButton(
@@ -569,8 +676,7 @@ class AutoMasterApp(ctk.CTk):
     ctk.CTkLabel(
         self,
         text=(
-            f"48 kHz / 24-bit WAV  •  Ceiling {TARGET_CEILING_DB} dBTP  •"
-            f"  v{APP_VERSION}"
+            f"48 kHz / 24-bit WAV  •  Custom Ceiling dBTP  •  v{APP_VERSION}"
         ),
         font=ctk.CTkFont(size=11),
         text_color="#9ca3af",
@@ -581,7 +687,7 @@ class AutoMasterApp(ctk.CTk):
     preset_frame.pack(padx=16, fill="x", pady=(0, 8))
     ctk.CTkLabel(
         preset_frame,
-        text="Preset Profil (EQ, Stereo Width & Loudness)",
+        text="Mode / Preset Profil (EQ, Stereo Width & Loudness)",
         font=ctk.CTkFont(size=11, weight="bold"),
     ).pack(anchor="w", padx=12, pady=(7, 3))
 
@@ -591,7 +697,7 @@ class AutoMasterApp(ctk.CTk):
         preset_row,
         height=28,
         variable=self.preset_var,
-        values=[NO_PRESET],
+        values=[NO_PRESET, AUTO_ANALYZE],
         command=self.load_preset,
     )
     self.preset_menu.pack(side="left", fill="x", expand=True, padx=(0, 6))
@@ -609,7 +715,7 @@ class AutoMasterApp(ctk.CTk):
         text="Hapus",
         width=58,
         height=28,
-        state="disabled",  # aktif hanya saat ada preset yang dipilih
+        state="disabled",
         fg_color="#7f1d1d",
         hover_color="#991b1b",
         font=ctk.CTkFont(size=12),
@@ -621,40 +727,54 @@ class AutoMasterApp(ctk.CTk):
     frame = ctk.CTkFrame(self, corner_radius=10)
     frame.pack(padx=16, fill="x")
     self.target_entry = self._build_file_row(
-        frame, "Lagu Target", "Pilih file .wav / .mp3 / .flac...",
+        frame,
+        "Lagu Target",
+        "Pilih file .wav / .mp3 / .flac...",
         self.pick_target,
     )
     self.ref_entry = self._build_file_row(
-        frame, "Lagu Referensi (Opsional jika pakai preset)",
-        "Pilih file referensi...", self.pick_ref,
+        frame,
+        "Lagu Referensi (Opsional jika pakai Preset / Auto)",
+        "Pilih file referensi...",
+        self.pick_ref,
     )
     self.output_entry = self._build_file_row(
-        frame, "Lokasi & Nama File Hasil (Opsional)",
+        frame,
+        "Lokasi & Nama File Hasil (Opsional)",
         "Default: Documents/Eruha Auto Mastering/Result",
         self.pick_output_file,
     )
 
-    # Target LUFS
+    # Target LUFS & Custom Ceiling berdampingan
+    opts_row = ctk.CTkFrame(frame, fg_color="transparent")
+    opts_row.pack(fill="x", padx=12, pady=(2, 10))
+
+    lufs_col = ctk.CTkFrame(opts_row, fg_color="transparent")
+    lufs_col.pack(side="left", fill="x", expand=True, padx=(0, 6))
     ctk.CTkLabel(
-        frame,
+        lufs_col,
         text="Target LUFS (Opsional)",
         font=ctk.CTkFont(size=12, weight="bold"),
-    ).pack(anchor="w", padx=12, pady=(2, 2))
-    lufs_row = ctk.CTkFrame(frame, fg_color="transparent")
-    lufs_row.pack(fill="x", padx=12, pady=(0, 10))
+    ).pack(anchor="w", pady=(0, 2))
     self.lufs_entry = ctk.CTkEntry(
-        lufs_row, height=28, width=90, placeholder_text="misal: -8.5"
+        lufs_col, height=28, placeholder_text="misal: -6.0"
     )
-    self.lufs_entry.pack(side="left", padx=(0, 8))
+    self.lufs_entry.pack(fill="x")
+
+    ceil_col = ctk.CTkFrame(opts_row, fg_color="transparent")
+    ceil_col.pack(side="right", fill="x", expand=True, padx=(6, 0))
     ctk.CTkLabel(
-        lufs_row,
-        text="Kosongkan utk ikut referensi/preset",
-        font=ctk.CTkFont(size=11),
-        text_color="#9ca3af",
-    ).pack(side="left")
+        ceil_col,
+        text=f"Ceiling dBTP (Default {TARGET_CEILING_DB})",
+        font=ctk.CTkFont(size=12, weight="bold"),
+    ).pack(anchor="w", pady=(0, 2))
+    self.ceiling_entry = ctk.CTkEntry(
+        ceil_col, height=28, placeholder_text=f"{TARGET_CEILING_DB}"
+    )
+    self.ceiling_entry.pack(fill="x")
 
     # Progress & Status
-    self.progress = ctk.CTkProgressBar(self, mode="indeterminate", height=6)
+    self.progress = ctk.CTkProgressBar(self, mode="determinate", height=6)
     self.progress.pack(padx=16, pady=(10, 4), fill="x")
     self.progress.set(0)
     ctk.CTkLabel(
@@ -667,53 +787,50 @@ class AutoMasterApp(ctk.CTk):
     # Tombol Start
     self.btn_run = ctk.CTkButton(
         self,
-        text="MULAI MASTERING",
+        text="PROSES & PREVIEW",
         height=36,
         font=ctk.CTkFont(size=13, weight="bold"),
         command=self.start_mastering,
     )
     self.btn_run.pack(padx=16, fill="x")
 
-    # Tombol Aksi Hasil
-    result_row = ctk.CTkFrame(self, fg_color="transparent")
-    result_row.pack(padx=16, pady=(8, 0), fill="x")
-    self.btn_open_file = ctk.CTkButton(
-        result_row,
-        text="Buka File",
-        height=28,
+    self.btn_reopen_preview = ctk.CTkButton(
+        self,
+        text="BUKA PREVIEW TERAKHIR",
+        height=30,
         state="disabled",
         fg_color="#374151",
         hover_color="#4b5563",
-        command=self.open_last_file,
+        command=self.reopen_preview,
     )
-    self.btn_open_file.pack(side="left", fill="x", expand=True, padx=(0, 4))
-    self.btn_open_folder = ctk.CTkButton(
-        result_row,
-        text="Buka Folder",
-        height=28,
-        state="disabled",
-        fg_color="#374151",
-        hover_color="#4b5563",
-        command=self.open_last_folder,
-    )
-    self.btn_open_folder.pack(side="right", fill="x", expand=True, padx=(4, 0))
+    self.btn_reopen_preview.pack(padx=16, pady=(6, 0), fill="x")
 
-    # Log (ikut memanjang saat jendela di-resize)
+    # Log
     self.log_box = ctk.CTkTextbox(self, height=62, font=ctk.CTkFont(size=10))
     self.log_box.pack(padx=16, pady=(8, 12), fill="both", expand=True)
     self.log_box.insert("end", "Log proses akan muncul di sini...\n")
     self.log_box.configure(state="disabled")
 
-  # --- INPUT LUFS ---
+  # --- INPUT LUFS & CEILING ---
   def _read_lufs(self):
-    """Mengembalikan (valid, nilai). Menampilkan peringatan jika salah."""
     try:
       return True, parse_lufs(self.lufs_entry.get())
     except ValueError:
       messagebox.showwarning(
           "Input LUFS Salah",
-          f"Masukkan angka antara {LUFS_MIN:g} dan {LUFS_MAX:g}, misalnya -8"
+          f"Masukkan angka antara {LUFS_MIN:g} dan {LUFS_MAX:g}, misalnya -6"
           " atau -14. Jangan lupa tanda minusnya.",
+      )
+      return False, None
+
+  def _read_ceiling(self):
+    try:
+      return True, parse_ceiling(self.ceiling_entry.get())
+    except ValueError:
+      messagebox.showwarning(
+          "Input Ceiling Salah",
+          f"Masukkan angka antara {CEILING_MIN:g} dan {CEILING_MAX:g} dBTP,"
+          " misalnya -0.3 atau -1.0.",
       )
       return False, None
 
@@ -723,7 +840,7 @@ class AutoMasterApp(ctk.CTk):
     files = sorted(
         f[:-5] for f in os.listdir(PRESETS_DIR) if f.lower().endswith(".json")
     )
-    self.preset_menu.configure(values=[NO_PRESET] + files)
+    self.preset_menu.configure(values=[NO_PRESET, AUTO_ANALYZE] + files)
 
   def _activate_profile(self, name, profile):
     self.loaded_profile = profile
@@ -736,7 +853,6 @@ class AutoMasterApp(ctk.CTk):
   def _deactivate_profile(self):
     self.loaded_profile = None
     self.preset_var.set(NO_PRESET)
-    # Hapus LUFS bawaan preset, tapi pertahankan angka yang diketik pengguna
     if self.lufs_entry.get().strip() == self.auto_lufs_text:
       set_entry(self.lufs_entry, "")
       self.focus_set()
@@ -747,7 +863,7 @@ class AutoMasterApp(ctk.CTk):
     result = {"value": None}
     win = ctk.CTkToplevel(self)
     win.title("Simpan Preset")
-    center_window(win, 340, 150)
+    center_window(win, 340, 205)
     win.resizable(False, False)
     win.transient(self)
     win.wait_visibility()
@@ -762,8 +878,14 @@ class AutoMasterApp(ctk.CTk):
     entry.pack(pady=(0, 14))
     entry.focus_set()
 
+    ctk.CTkLabel(win, text="Deskripsi (opsional):").pack(anchor="w", padx=30)
+    description_entry = ctk.CTkEntry(
+        win, width=280, placeholder_text="misal: vokal terang dan low-end rapat"
+    )
+    description_entry.pack(pady=(2, 14))
+
     def _ok(event=None):
-      result["value"] = entry.get().strip()
+      result["value"] = (entry.get().strip(), description_entry.get().strip())
       win.destroy()
 
     entry.bind("<Return>", _ok)
@@ -795,11 +917,14 @@ class AutoMasterApp(ctk.CTk):
     valid, custom_lufs = self._read_lufs()
     if not valid:
       return
-    # LUFS bawaan preset lain jangan ikut tersimpan ke preset baru
     if self.lufs_entry.get().strip() == self.auto_lufs_text:
       custom_lufs = None
 
-    name = sanitize_preset_name(self._ask_preset_name() or "")
+    preset_input = self._ask_preset_name()
+    if not preset_input:
+      return
+    name = sanitize_preset_name(preset_input[0])
+    description = preset_input[1]
     if not name:
       return
     preset_path = os.path.join(PRESETS_DIR, f"{name}.json")
@@ -809,18 +934,22 @@ class AutoMasterApp(ctk.CTk):
       return
 
     self.set_status("Mengekstrak kurva EQ, stereo width & loudness...")
+    self.cancel_event = threading.Event()
     self._set_busy(True, "MENYIMPAN PRESET...")
     threading.Thread(
         target=self._preset_worker,
-        args=(ref, name, preset_path, custom_lufs),
+        args=(ref, name, description, preset_path, custom_lufs),
         daemon=True,
     ).start()
 
-  def _preset_worker(self, ref, name, preset_path, custom_lufs):
+  def _preset_worker(self, ref, name, description, preset_path, custom_lufs):
     try:
-      profile = extract_reference_profile(ref)
+      profile = extract_reference_profile(ref, cancel_event=self.cancel_event)
+      check_cancel(self.cancel_event)
       if custom_lufs is not None:
         profile["ref_lufs"] = custom_lufs
+      profile["name"] = name
+      profile["description"] = description
       os.makedirs(PRESETS_DIR, exist_ok=True)
       tmp_path = preset_path + ".tmp"
       with open(tmp_path, "w", encoding="utf-8") as f:
@@ -835,6 +964,7 @@ class AutoMasterApp(ctk.CTk):
     self.refresh_presets()
     self._activate_profile(name, profile)
     self._set_busy(False)
+    self.cancel_event = None
     self.status_var.set(f"Preset '{name}' tersimpan dan sekarang aktif.")
     self._append_log(
         f"[PRESET] Profil '{name}' disimpan & aktif (LUFS:"
@@ -851,6 +981,18 @@ class AutoMasterApp(ctk.CTk):
       self._deactivate_profile()
       self._append_log("[PRESET] Dinonaktifkan (mode referensi file).")
       self.status_var.set("Preset nonaktif. Memakai file referensi.")
+      return
+
+    if choice == AUTO_ANALYZE:
+      self._deactivate_profile()
+      self.loaded_profile = AUTO_ANALYZE
+      self.preset_var.set(AUTO_ANALYZE)
+      self._update_delete_button()
+      self._append_log(
+          "[AUTO] Mode Auto Analyze aktif (EQ ±3.5 dB, target otomatis hingga"
+          " -6.0 LUFS)."
+      )
+      self.status_var.set("Auto Analyze aktif. Cukup pilih Lagu Target.")
       return
 
     try:
@@ -871,6 +1013,8 @@ class AutoMasterApp(ctk.CTk):
         f"[PRESET] Profil '{choice}' dimuat (LUFS: {profile['ref_lufs']:.2f},"
         f" Width: {profile['width_ratio']:.2f})"
     )
+    if profile.get("description"):
+      self._append_log(f"[PRESET] Deskripsi: {profile['description']}")
     if profile.get("version", 1) < PROFILE_VERSION:
       self._append_log(
           "[PRESET] Dibuat dengan versi lama. Sebaiknya simpan ulang dari lagu"
@@ -880,7 +1024,7 @@ class AutoMasterApp(ctk.CTk):
 
   def delete_preset(self):
     name = self.preset_var.get()
-    if name == NO_PRESET:
+    if name in (NO_PRESET, AUTO_ANALYZE):
       return
     if not messagebox.askyesno(
         "Hapus Preset",
@@ -892,7 +1036,7 @@ class AutoMasterApp(ctk.CTk):
     try:
       os.remove(os.path.join(PRESETS_DIR, f"{name}.json"))
     except FileNotFoundError:
-      pass  # sudah dihapus di luar aplikasi
+      pass
     except OSError as e:
       messagebox.showerror("Gagal Menghapus Preset", str(e))
       return
@@ -920,55 +1064,6 @@ class AutoMasterApp(ctk.CTk):
   def open_last_folder(self):
     self._open_result(folder=True)
 
-  def _show_done_dialog(self, output_path):
-    win = ctk.CTkToplevel(self)
-    win.title("Mastering Selesai")
-    center_window(win, 420, 180)
-    win.resizable(False, False)
-    win.transient(self)
-    win.wait_visibility()
-    win.grab_set()
-
-    ctk.CTkLabel(
-        win,
-        text="Mastering Berhasil!",
-        font=ctk.CTkFont(size=16, weight="bold"),
-    ).pack(pady=(20, 6))
-    ctk.CTkLabel(
-        win,
-        text=os.path.basename(output_path),
-        font=ctk.CTkFont(size=12),
-        text_color="#9ca3af",
-        wraplength=380,
-    ).pack(pady=(0, 18))
-
-    def _close_then(action):
-      win.destroy()
-      action()
-
-    btn_row = ctk.CTkFrame(win, fg_color="transparent")
-    btn_row.pack(fill="x", padx=24)
-    ctk.CTkButton(
-        btn_row,
-        text="Buka",
-        command=lambda: _close_then(self.open_last_file),
-    ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-    ctk.CTkButton(
-        btn_row,
-        text="Buka Folder",
-        fg_color="#374151",
-        hover_color="#4b5563",
-        command=lambda: _close_then(self.open_last_folder),
-    ).pack(side="left", fill="x", expand=True, padx=(6, 6))
-    ctk.CTkButton(
-        btn_row,
-        text="Tutup",
-        width=70,
-        fg_color="transparent",
-        border_width=1,
-        command=win.destroy,
-    ).pack(side="right", padx=(6, 0))
-
   # --- PILIH FILE ---
   def pick_target(self):
     path = filedialog.askopenfilename(
@@ -985,7 +1080,7 @@ class AutoMasterApp(ctk.CTk):
       set_entry(self.ref_entry, path)
       if self.loaded_profile is not None:
         self.status_var.set(
-            f"Preset '{self.preset_var.get()}' masih aktif. Pilih"
+            f"Mode '{self.preset_var.get()}' masih aktif. Pilih"
             f" '{NO_PRESET}' jika ingin memakai file referensi ini."
         )
 
@@ -1008,7 +1103,7 @@ class AutoMasterApp(ctk.CTk):
     )
     if path:
       set_entry(self.output_entry, path)
-      self.confirmed_output = path  # dialog sudah menanyakan soal menimpa
+      self.confirmed_output = path
 
   # --- PROSES MASTERING ---
   def start_mastering(self):
@@ -1022,17 +1117,24 @@ class AutoMasterApp(ctk.CTk):
       return
     if profile is None and not os.path.isfile(ref):
       messagebox.showwarning(
-          "Referensi / Preset Kosong",
-          "Pilih file Lagu Referensi atau aktifkan salah satu Preset Profil.",
+          "Referensi / Mode Kosong",
+          "Pilih file Lagu Referensi, Preset Profil, atau Auto Analyze.",
       )
       return
-    valid, target_lufs = self._read_lufs()
-    if not valid:
+    valid_l, target_lufs = self._read_lufs()
+    if not valid_l:
+      return
+    valid_c, ceiling_db = self._read_ceiling()
+    if not valid_c:
       return
 
     self._clear_log()
     self._append_log(f"Target    : {os.path.basename(target)}")
-    if profile is not None:
+    self._append_log(f"Ceiling   : {ceiling_db:.1f} dBTP")
+    if profile == AUTO_ANALYZE:
+      self._append_log("Mode      : Auto Analyze (Tanpa Referensi)")
+      self.status_var.set("Menganalisis audio & menyiapkan preview...")
+    elif isinstance(profile, dict):
       self._append_log(f"Mode      : Preset Profil ({self.preset_var.get()})")
       if ref:
         self._append_log("Catatan   : file referensi diabaikan, preset aktif.")
@@ -1041,21 +1143,28 @@ class AutoMasterApp(ctk.CTk):
       self._append_log(f"Referensi : {os.path.basename(ref)}")
       self.status_var.set("Menganalisis & melakukan reference mastering...")
 
-    # Izin menimpa hanya berlaku untuk satu kali proses
     overwrite = bool(custom_out) and custom_out == self.confirmed_output
     self.confirmed_output = None
 
     self._set_busy(True)
+    self.cancel_event = threading.Event()
     threading.Thread(
         target=self._run_worker,
-        args=(target, ref, custom_out, target_lufs, profile, overwrite),
+        args=(
+            target,
+            ref,
+            custom_out,
+            target_lufs,
+            ceiling_db,
+            profile,
+            overwrite,
+        ),
         daemon=True,
     ).start()
 
   def _resolve_output_path(
       self, custom_out, target, ref, requested_lufs, final_lufs, overwrite
   ):
-    """Menentukan path hasil. Nama default memakai LUFS akhir yang terukur."""
     default_name = self._build_default_filename(
         target, None if requested_lufs is None else final_lufs
     )
@@ -1069,17 +1178,31 @@ class AutoMasterApp(ctk.CTk):
       path = custom_out + ".wav"
     path = os.path.abspath(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    # Jangan pernah menimpa lagu asli
     if not overwrite or same_file(path, target) or same_file(path, ref):
       path = get_unique_filepath(path)
     return path
 
-  def _run_worker(self, target, ref, custom_out, target_lufs, profile, overwrite):
+  def _run_worker(
+      self, target, ref, custom_out, target_lufs, ceiling_db, profile, overwrite
+  ):
+    cancel_event = self.cancel_event
     try:
-      if profile is not None:
-        out, sr, info = master_with_profile(target, profile, target_lufs)
+      self.post(self._set_progress, 0.05)
+      if profile == AUTO_ANALYZE:
+        dry_data, out, sr, info = auto_analyze_and_master(
+            target, target_lufs, ceiling_db, cancel_event=cancel_event
+        )
+        self.post(self._set_progress, 0.80)
+      elif isinstance(profile, dict):
+        dry_data, out, sr, info = master_with_profile(
+            target, profile, target_lufs, ceiling_db, cancel_event=cancel_event
+        )
+        self.post(self._set_progress, 0.80)
       else:
-        out, sr, info = master_with_reference(target, ref, target_lufs)
+        dry_data, out, sr, info = master_with_reference(
+            target, ref, target_lufs, ceiling_db, cancel_event=cancel_event
+        )
+        self.post(self._set_progress, 0.80)
 
       self.log(f"LUFS awal : {info['initial_lufs']:.2f} LUFS")
       self.log(
@@ -1090,35 +1213,92 @@ class AutoMasterApp(ctk.CTk):
           f"True peak : {info['true_peak_db']:.2f} dBTP | Limiter maks:"
           f" -{info['max_reduction_db']:.1f} dB"
       )
+      if "auto_crest_db" in info:
+        self.log(f"Crest fact: {info['auto_crest_db']:.1f} dB")
       if info["target_lufs"] - info["final_lufs"] > 0.5:
         self.log(
             "[INFO] Target LUFS terlalu keras untuk lagu ini, limiter sudah"
             " mencapai batas aman."
         )
 
-      output_path = self._resolve_output_path(
+      default_output_path = self._resolve_output_path(
           custom_out, target, ref, target_lufs, info["final_lufs"], overwrite
       )
-      write_wav_atomic(output_path, out, sr)
+      check_cancel(cancel_event)
+      self.post(self._set_progress, 0.95)
+    except ProcessingCancelled:
+      self.post(self._on_cancelled)
+      return
     except Exception as e:
       self.post(self._on_failed, "Mastering Gagal", str(e))
       return
-    self.post(self._on_mastering_done, output_path)
-
-  def _on_mastering_done(self, output_path):
-    self.last_output_path = output_path
-    self._set_busy(False)
-    self.status_var.set(
-        f"Selesai! Disimpan sebagai: {os.path.basename(output_path)}"
+    self.post(
+        self._open_preview,
+        dry_data,
+        out,
+        sr,
+        default_output_path,
+        info,
+        ceiling_db,
+        target,
     )
-    self._append_log(f"Output: {output_path}")
-    self._show_done_dialog(output_path)
+
+  def _open_preview(
+      self, dry_data, out, sr, default_output_path, info, ceiling_db, target_path
+  ):
+    self._set_busy(False)
+    self.cancel_event = None
+    self.status_var.set("Preview siap! Sesuaikan slider lalu klik Simpan.")
+
+    def _on_saved(saved_path):
+      self.last_output_path = saved_path
+      self._append_log(f"Output: {saved_path}")
+      self.status_var.set(
+          f"Selesai! Disimpan sebagai: {os.path.basename(saved_path)}"
+      )
+
+    if self.preview_window is not None and self.preview_window.winfo_exists():
+      self.preview_window.destroy()
+
+    self.preview_window = PreviewWindow(
+        self,
+        dry_audio=dry_data,
+        matched_audio=out,
+        sr=sr,
+        default_save_path=default_output_path,
+        initial_lufs=info["target_lufs"],
+        initial_ceiling=ceiling_db,
+        metadata_source=target_path,
+        on_save_callback=_on_saved,
+        on_close_callback=self._on_preview_closed,
+    )
+    self.btn_reopen_preview.configure(state="normal")
+
+  def _on_preview_closed(self):
+    self.btn_reopen_preview.configure(state="normal")
+    self.status_var.set("Preview ditutup. Hasil masih tersimpan di memori.")
+
+  def reopen_preview(self):
+    if self.preview_window is None or not self.preview_window.winfo_exists():
+      self.btn_reopen_preview.configure(state="disabled")
+      self.status_var.set("Preview terakhir sudah tidak tersedia.")
+      return
+    self.preview_window.deiconify()
+    self.preview_window.lift()
+    self.preview_window.focus_force()
 
   def _on_failed(self, title, message):
     self._set_busy(False)
+    self.cancel_event = None
     self.status_var.set("Terjadi error saat memproses.")
     self._append_log(f"[ERROR] {message}")
     messagebox.showerror(title, message)
+
+  def _on_cancelled(self):
+    self._set_busy(False)
+    self.cancel_event = None
+    self.status_var.set("Proses dibatalkan.")
+    self._append_log("[INFO] Proses dibatalkan pengguna.")
 
 
 if __name__ == "__main__":

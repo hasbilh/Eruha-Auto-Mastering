@@ -1,6 +1,6 @@
 [Setup]
 AppName=Eruha Auto Mastering
-AppVersion=0.2
+AppVersion=0.3
 AppPublisher=Eruharecords
 AppPublisherURL=https://hasbilh.github.io
 AppSupportURL=https://hasbilh.github.io
@@ -11,7 +11,7 @@ DisableProgramGroupPage=yes
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\Eruha Auto Mastering.exe
 OutputDir=installer_output
-OutputBaseFilename=Eruha_Auto_Mastering_Setup_v0.2
+OutputBaseFilename=Eruha_Auto_Mastering_Setup_v0.3
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern

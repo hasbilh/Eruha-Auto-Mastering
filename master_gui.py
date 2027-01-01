@@ -1,19 +1,44 @@
 import json
+import math
 import os
+import queue
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
+
 import customtkinter as ctk
 import matchering as mg
 import numpy as np
 import pyloudnorm as pyln
 import soundfile as sf
+from scipy.ndimage import minimum_filter1d
+from scipy.signal import resample_poly
 
 # --- KONFIGURASI ---
+APP_VERSION = "0.1"
 OUTPUT_SAMPLE_RATE = 48000
-TARGET_CEILING_DB = -0.3
+TARGET_CEILING_DB = -0.3  # true peak (dBTP); -1.0 lebih aman untuk streaming
 FFT_SIZE = 4096
+MAX_EQ_DB = 9.0
+LUFS_MIN, LUFS_MAX = -30.0, -5.0
+
+# Limiter
+LOOKAHEAD_MS = 3.0
+RELEASE_MS = 80.0
+CONTROL_BLOCK = 16  # resolusi kurva gain limiter (sample)
+LUFS_TOLERANCE = 0.1
+MAX_EXTRA_PUSH_DB = 6.0  # batas dorongan tambahan demi mengejar target LUFS
+
+PROFILE_VERSION = 2
+NO_PRESET = "-- Tidak pakai preset --"
+AUDIO_FILETYPES = [
+    ("Audio Files", "*.wav *.flac *.mp3 *.aac *.ogg *.m4a"),
+    ("All Files", "*.*"),
+]
 
 BASE_APP_DIR = os.path.join(
     os.path.expanduser("~"), "Documents", "Eruha Auto Mastering"
@@ -21,20 +46,10 @@ BASE_APP_DIR = os.path.join(
 DEFAULT_OUTPUT_DIR = os.path.join(BASE_APP_DIR, "Result")
 PRESETS_DIR = os.path.join(BASE_APP_DIR, "Presets")
 
-ctk.set_appearance_mode("dark")
-ctk.set_default_color_theme("blue")
 
-
-def center_window(window, width, height):
-  """Memposisikan jendela tepat di tengah layar desktop."""
-  window.update_idletasks()
-  screen_w = window.winfo_screenwidth()
-  screen_h = window.winfo_screenheight()
-  x = int((screen_w - width) / 2)
-  y = int((screen_h - height) / 2)
-  window.geometry(f"{width}x{height}+{x}+{y}")
-
-
+# =====================================================================
+# UTILITAS FILE
+# =====================================================================
 def get_unique_filepath(filepath):
   """Menambahkan penomoran di belakang nama file jika sudah ada yang sama."""
   if not os.path.exists(filepath):
@@ -48,170 +63,409 @@ def get_unique_filepath(filepath):
     counter += 1
 
 
+def same_file(a, b):
+  """True jika dua path menunjuk file yang sama."""
+  try:
+    return os.path.samefile(a, b)
+  except OSError:
+    return False
+
+
+def sanitize_preset_name(name):
+  """Membersihkan nama preset agar sah sebagai nama file Windows."""
+  name = "".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in name)
+  name = name.strip().rstrip(". ")
+  reserved = {"CON", "PRN", "AUX", "NUL"}
+  reserved |= {f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
+  if name.split(".")[0].upper() in reserved or name == NO_PRESET:
+    name = f"_{name}"
+  return name
+
+
+def parse_lufs(text):
+  """Mengubah teks menjadi LUFS. Kosong -> None, tidak valid -> ValueError."""
+  text = text.strip().replace(",", ".")
+  if not text:
+    return None
+  value = float(text)
+  if not math.isfinite(value) or not LUFS_MIN <= value <= LUFS_MAX:
+    raise ValueError("LUFS di luar rentang")
+  return value
+
+
+def open_path(path):
+  """Membuka file/folder dengan aplikasi bawaan sistem operasi."""
+  if sys.platform == "win32":
+    os.startfile(path)
+  elif sys.platform == "darwin":
+    subprocess.Popen(["open", path])
+  else:
+    subprocess.Popen(["xdg-open", path])
+
+
+def write_wav_atomic(output_path, data, sr):
+  """Menulis ke file sementara dulu agar tidak ada hasil setengah jadi."""
+  fd, tmp_path = tempfile.mkstemp(
+      suffix=".tmp", dir=os.path.dirname(os.path.abspath(output_path))
+  )
+  os.close(fd)
+  try:
+    sf.write(tmp_path, data, sr, subtype="PCM_24", format="WAV")
+    os.replace(tmp_path, output_path)
+  finally:
+    if os.path.exists(tmp_path):
+      os.remove(tmp_path)
+
+
+# =====================================================================
+# MEMUAT AUDIO
+# =====================================================================
+def find_ffmpeg():
+  """Mencari FFmpeg di folder aplikasi lebih dulu, lalu di PATH."""
+  app_dir = os.path.dirname(
+      sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+  )
+  return shutil.which("ffmpeg", path=app_dir) or shutil.which("ffmpeg")
+
+
+def _read_with_ffmpeg(path):
+  """Cadangan untuk format yang tidak didukung soundfile (AAC/M4A)."""
+  ffmpeg = find_ffmpeg()
+  if ffmpeg is None:
+    raise RuntimeError(
+        f"Format file '{os.path.basename(path)}' tidak bisa dibaca langsung."
+        " Taruh ffmpeg.exe di folder aplikasi, atau ubah filenya ke WAV/FLAC/MP3 terlebih dahulu."
+    )
+  with tempfile.TemporaryDirectory() as tmp_dir:
+    wav_path = os.path.join(tmp_dir, "decoded.wav")
+    result = subprocess.run(
+        [ffmpeg, "-nostdin", "-v", "error", "-i", path, "-vn",
+         "-c:a", "pcm_f32le", wav_path],
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode != 0 or not os.path.exists(wav_path):
+      raise RuntimeError(
+          f"File '{os.path.basename(path)}' rusak atau bukan file audio."
+      )
+    return sf.read(wav_path, always_2d=True)
+
+
 def resample_audio(data, orig_sr, target_sr):
-  """Resample sederhana dengan interpolasi linear jika sample rate berbeda."""
+  """Resample polyphase dengan filter anti-aliasing."""
   if orig_sr == target_sr:
     return data
-  n_samples = int(round(len(data) * target_sr / orig_sr))
-  x_old = np.linspace(0.0, 1.0, len(data))
-  x_new = np.linspace(0.0, 1.0, n_samples)
-  if data.ndim == 1:
-    return np.interp(x_new, x_old, data)
-  out = np.zeros((n_samples, data.shape[1]), dtype=np.float64)
-  for ch in range(data.shape[1]):
-    out[:, ch] = np.interp(x_new, x_old, data[:, ch])
-  return out
+  g = math.gcd(int(orig_sr), int(target_sr))
+  return resample_poly(data, target_sr // g, orig_sr // g, axis=0)
+
+
+def check_audio(data, sr, name):
+  """Menolak audio yang terlalu pendek, hening, atau berisi data rusak."""
+  if len(data) < int(0.5 * sr):
+    raise ValueError(f"'{name}' terlalu pendek (minimal 0,5 detik).")
+  if not np.all(np.isfinite(data)):
+    raise ValueError(f"'{name}' berisi data audio yang rusak.")
+  if not math.isfinite(measure_lufs(data, sr)):
+    raise ValueError(f"'{name}' hening atau terlalu pelan untuk diproses.")
+
+
+def load_audio(path):
+  """Memuat audio sebagai stereo float64 pada OUTPUT_SAMPLE_RATE."""
+  try:
+    data, sr = sf.read(path, always_2d=True)
+  except RuntimeError:
+    data, sr = _read_with_ffmpeg(path)
+  if data.shape[1] == 1:
+    data = np.repeat(data, 2, axis=1)
+  elif data.shape[1] > 2:
+    data = data[:, :2]
+  data = resample_audio(data, sr, OUTPUT_SAMPLE_RATE)
+  check_audio(data, OUTPUT_SAMPLE_RATE, os.path.basename(path))
+  return data, OUTPUT_SAMPLE_RATE
+
+
+# =====================================================================
+# ANALISIS & EQ MATCHING
+# =====================================================================
+def measure_lufs(data, sr):
+  return float(pyln.Meter(sr).integrated_loudness(data))
+
+
+def rms(x):
+  return float(np.sqrt(np.mean(x**2)) + 1e-10)
+
+
+def to_mid_side(data):
+  mid = 0.5 * (data[:, 0] + data[:, 1])
+  side = 0.5 * (data[:, 0] - data[:, 1])
+  return mid, side
 
 
 def compute_avg_spectrum(mono_signal, n_fft=FFT_SIZE):
   """Menghitung rata-rata kurva spektrum frekuensi (magnitude)."""
   hop = n_fft // 2
   window = np.hanning(n_fft)
-  if len(mono_signal) < n_fft:
-    padded = np.zeros(n_fft, dtype=np.float64)
-    padded[: len(mono_signal)] = mono_signal
-    return np.abs(np.fft.rfft(padded * window)) + 1e-10
-
-  n_frames = (len(mono_signal) - n_fft) // hop + 1
+  n_frames = max((len(mono_signal) - n_fft) // hop + 1, 1)
   acc = np.zeros(n_fft // 2 + 1, dtype=np.float64)
   for i in range(n_frames):
     start = i * hop
-    frame = mono_signal[start : start + n_fft] * window
-    acc += np.abs(np.fft.rfft(frame))
-  return (acc / max(n_frames, 1)) + 1e-10
+    acc += np.abs(np.fft.rfft(mono_signal[start : start + n_fft] * window))
+  return acc / n_frames + 1e-10
 
 
 def extract_reference_profile(audio_path):
   """Mengekstrak kurva EQ (Mid/Side spectrum), rasio stereo width, dan LUFS."""
-  data, sr = sf.read(audio_path, always_2d=True)
-  if data.shape[1] == 1:
-    data = np.repeat(data, 2, axis=1)
-  elif data.shape[1] > 2:
-    data = data[:, :2]
-
-  data = resample_audio(data, sr, OUTPUT_SAMPLE_RATE)
-  sr = OUTPUT_SAMPLE_RATE
-
-  mid = 0.5 * (data[:, 0] + data[:, 1])
-  side = 0.5 * (data[:, 0] - data[:, 1])
-
-  mid_spec = compute_avg_spectrum(mid, FFT_SIZE)
-  side_spec = compute_avg_spectrum(side, FFT_SIZE)
-
-  mid_rms = float(np.sqrt(np.mean(mid**2)) + 1e-10)
-  side_rms = float(np.sqrt(np.mean(side**2)) + 1e-10)
-  width_ratio = side_rms / mid_rms
-
-  meter = pyln.Meter(sr)
-  ref_lufs = float(meter.integrated_loudness(data))
-
+  data, sr = load_audio(audio_path)
+  mid, side = to_mid_side(data)
   return {
+      "version": PROFILE_VERSION,
       "sample_rate": sr,
       "fft_size": FFT_SIZE,
-      "mid_spectrum": mid_spec.tolist(),
-      "side_spectrum": side_spec.tolist(),
-      "width_ratio": width_ratio,
-      "ref_lufs": ref_lufs,
+      "mid_spectrum": compute_avg_spectrum(mid).tolist(),
+      "side_spectrum": compute_avg_spectrum(side).tolist(),
+      "width_ratio": rms(side) / rms(mid),
+      "ref_lufs": measure_lufs(data, sr),
   }
 
 
-def smooth_curve(curve, kernel_size=15):
-  """Menghaluskan kurva rasio EQ agar tidak terdengar tajam/resonant."""
-  kernel = np.ones(kernel_size, dtype=np.float64) / kernel_size
-  return np.convolve(curve, kernel, mode="same")
+def validate_profile(profile):
+  """Memastikan isi preset lengkap dan cocok dengan versi aplikasi ini."""
+  if not isinstance(profile, dict) or "mid_spectrum" not in profile:
+    raise ValueError(
+        "Preset ini format lama. Simpan ulang dengan lagu referensi agar kurva"
+        " EQ ikut tersimpan."
+    )
+  if (
+      profile.get("sample_rate") != OUTPUT_SAMPLE_RATE
+      or profile.get("fft_size") != FFT_SIZE
+  ):
+    raise ValueError("Sample rate / ukuran FFT preset tidak cocok.")
+  for key in ("mid_spectrum", "side_spectrum"):
+    spec = np.asarray(profile.get(key, []), dtype=np.float64)
+    if spec.shape != (FFT_SIZE // 2 + 1,) or not np.all(np.isfinite(spec)):
+      raise ValueError(f"Data '{key}' pada preset rusak.")
+  for key in ("width_ratio", "ref_lufs"):
+    if not math.isfinite(float(profile.get(key, math.nan))):
+      raise ValueError(f"Data '{key}' pada preset rusak.")
 
 
-def apply_eq_curve(channel_data, target_spec, ref_spec, n_fft=FFT_SIZE):
-  """Menerapkan EQ matching berbasis STFT overlap-add."""
-  ratio = ref_spec / (target_spec + 1e-10)
-  ratio = smooth_curve(ratio, kernel_size=15)
-  ratio = np.clip(ratio, 10 ** (-9.0 / 20.0), 10 ** (9.0 / 20.0))
+def smooth_curve(curve, fraction=6):
+  """Smoothing 1/6 oktaf: presisi di bass, halus di treble."""
+  idx = np.arange(len(curve))
+  h = 2 ** (1 / (2 * fraction))
+  lo = np.floor(idx / h).astype(int)
+  hi = np.minimum(np.ceil(idx * h).astype(int), len(curve) - 1) + 1
+  cs = np.concatenate([[0.0], np.cumsum(np.log(curve))])
+  return np.exp((cs[hi] - cs[lo]) / (hi - lo))
 
+
+def compute_eq_ratio(target_spec, ref_spec, n_fft=FFT_SIZE):
+  """Kurva gain EQ. Selisih volume dibuang agar murni membandingkan warna."""
+  ratio = ref_spec / target_spec
+  freqs = np.fft.rfftfreq(n_fft, 1 / OUTPUT_SAMPLE_RATE)
+  band = (freqs >= 100) & (freqs <= 10000)
+  ratio = ratio / np.exp(np.mean(np.log(ratio[band])))
+  limit = 10 ** (MAX_EQ_DB / 20.0)
+  return np.clip(smooth_curve(ratio), 1.0 / limit, limit)
+
+
+def apply_eq_curve(channel_data, ratio, n_fft=FFT_SIZE):
+  """Menerapkan kurva EQ berbasis STFT overlap-add."""
   hop = n_fft // 2
   window = np.hanning(n_fft)
-  pad_len = n_fft
-  padded = np.pad(channel_data, (pad_len, pad_len), mode="constant")
+  padded = np.pad(channel_data, (n_fft, 2 * n_fft))
   output = np.zeros_like(padded, dtype=np.float64)
   win_sum = np.zeros_like(padded, dtype=np.float64)
+  win_sq = window**2
 
   for start in range(0, len(padded) - n_fft + 1, hop):
-    frame = padded[start : start + n_fft] * window
-    spec = np.fft.rfft(frame)
-    spec_eq = spec * ratio
-    res = np.fft.irfft(spec_eq, n=n_fft) * window
-    output[start : start + n_fft] += res
-    win_sum[start : start + n_fft] += window**2
+    spec = np.fft.rfft(padded[start : start + n_fft] * window)
+    output[start : start + n_fft] += np.fft.irfft(spec * ratio, n=n_fft) * window
+    win_sum[start : start + n_fft] += win_sq
 
-  win_sum = np.where(win_sum < 1e-8, 1.0, win_sum)
-  output = output / win_sum
-  return output[pad_len : pad_len + len(channel_data)]
+  output /= np.where(win_sum < 1e-8, 1.0, win_sum)
+  return output[n_fft : n_fft + len(channel_data)]
 
 
-def apply_profile_mastering(target_path, output_path, profile, target_lufs):
-  """Menerapkan profil EQ, stereo width, LUFS, dan ceiling -0.3 dB dari preset."""
-  data, sr = sf.read(target_path, always_2d=True)
-  if data.shape[1] == 1:
-    data = np.repeat(data, 2, axis=1)
-  elif data.shape[1] > 2:
-    data = data[:, :2]
+def apply_profile(data, profile):
+  """Menerapkan EQ matching (Mid/Side) dan stereo width dari profil."""
+  mid, side = to_mid_side(data)
+  ref_mid = np.array(profile["mid_spectrum"], dtype=np.float64)
+  ref_side = np.array(profile["side_spectrum"], dtype=np.float64)
 
-  data = resample_audio(data, sr, OUTPUT_SAMPLE_RATE)
-  sr = OUTPUT_SAMPLE_RATE
+  # Spektrum side dari audio (hampir) mono hanya berisi noise, jangan dipakai
+  has_side = rms(side) > 1e-4 * rms(mid) and profile["width_ratio"] > 1e-4
 
-  mid = 0.5 * (data[:, 0] + data[:, 1])
-  side = 0.5 * (data[:, 0] - data[:, 1])
+  mid = apply_eq_curve(mid, compute_eq_ratio(compute_avg_spectrum(mid), ref_mid))
+  if has_side:
+    side = apply_eq_curve(
+        side, compute_eq_ratio(compute_avg_spectrum(side), ref_side)
+    )
 
-  # 1. EQ Matching (Mid & Side)
-  t_mid_spec = compute_avg_spectrum(mid, FFT_SIZE)
-  t_side_spec = compute_avg_spectrum(side, FFT_SIZE)
-  r_mid_spec = np.array(profile["mid_spectrum"], dtype=np.float64)
-  r_side_spec = np.array(profile["side_spectrum"], dtype=np.float64)
+  width_gain = np.clip(profile["width_ratio"] / (rms(side) / rms(mid)), 0.5, 2.0)
+  side = side * width_gain
+  return np.stack([mid + side, mid - side], axis=1)
 
-  mid_eq = apply_eq_curve(mid, t_mid_spec, r_mid_spec, FFT_SIZE)
-  side_eq = apply_eq_curve(side, t_side_spec, r_side_spec, FFT_SIZE)
 
-  # 2. Penyesuaian Stereo Width
-  mid_rms = np.sqrt(np.mean(mid_eq**2)) + 1e-10
-  side_rms = np.sqrt(np.mean(side_eq**2)) + 1e-10
-  current_width = side_rms / mid_rms
-  target_width = float(profile.get("width_ratio", current_width))
-  width_gain = np.clip(target_width / (current_width + 1e-10), 0.5, 2.0)
-  side_eq = side_eq * width_gain
+# =====================================================================
+# LIMITER TRUE PEAK & LOUDNESS
+# =====================================================================
+def true_peak_envelope(data, oversample=4, chunk=1 << 18, overlap=64):
+  """Peak antar-sample (oversampling 4x) per sample, maksimum dari L/R."""
+  n = len(data)
+  env = np.empty(n, dtype=np.float64)
+  for start in range(0, n, chunk):
+    end = min(start + chunk, n)
+    a, b = max(start - overlap, 0), min(end + overlap, n)
+    up = resample_poly(data[a:b], oversample, 1, axis=0)
+    up = np.abs(up).max(axis=1).reshape(-1, oversample)
+    peak = up.max(axis=1)
+    # Peak di antara sample i-1 dan i juga berlaku untuk sample i
+    peak[1:] = np.maximum(peak[1:], up[:-1, 1:].max(axis=1))
+    env[start:end] = peak[start - a : end - a]
+  return np.maximum(env, np.abs(data).max(axis=1))
 
-  # Rekonstruksi L/R
-  left = mid_eq + side_eq
-  right = mid_eq - side_eq
-  out = np.stack([left, right], axis=1)
 
-  # 3. Normalisasi LUFS
-  meter = pyln.Meter(sr)
-  current_lufs = meter.integrated_loudness(out)
-  use_lufs = (
-      target_lufs
-      if target_lufs is not None
-      else float(profile.get("ref_lufs", current_lufs))
-  )
-  out = pyln.normalize.loudness(out, current_lufs, use_lufs)
+def limiter_gain(peak_env, ceiling, sr):
+  """Kurva gain limiter look-ahead: turun sebelum peak, pulih perlahan."""
+  n = len(peak_env)
+  n_blocks = -(-n // CONTROL_BLOCK)
+  padded = np.zeros(n_blocks * CONTROL_BLOCK)
+  padded[:n] = peak_env
+  block_peak = padded.reshape(-1, CONTROL_BLOCK).max(axis=1)
+  needed = np.minimum(1.0, ceiling / np.maximum(block_peak, 1e-12))
+  if needed.min() >= 1.0:
+    return np.ones(n)
 
-  # 4. Ceiling -0.3 dB
-  ceiling_linear = 10 ** (TARGET_CEILING_DB / 20.0)
-  peak = np.max(np.abs(out))
-  if peak > ceiling_linear:
-    out = out * (ceiling_linear / peak)
+  # Tahan gain minimum selebar jendela look-ahead (+1 blok utk interpolasi)
+  look = max(1, int(round(LOOKAHEAD_MS * 1e-3 * sr / CONTROL_BLOCK)))
+  held = minimum_filter1d(needed, size=2 * (look + 1) + 1, mode="nearest")
 
-  sf.write(output_path, out, sr, subtype="PCM_24")
-  final_lufs = float(meter.integrated_loudness(out))
-  return current_lufs, use_lufs, final_lufs
+  # Release eksponensial
+  coef = 1.0 - math.exp(-CONTROL_BLOCK / (RELEASE_MS * 1e-3 * sr))
+  released = held.tolist()
+  g = 1.0
+  for i, h in enumerate(released):
+    g += (1.0 - g) * coef
+    if h < g:
+      g = h
+    released[i] = g
+
+  # Haluskan. Rata-rata tidak pernah melebihi gain yang dibutuhkan peak
+  kernel = np.hanning(2 * look + 3)[1:-1]
+  kernel /= kernel.sum()
+  smooth = np.convolve(np.pad(released, look, mode="edge"), kernel, mode="valid")
+
+  centers = np.arange(n_blocks) * CONTROL_BLOCK + (CONTROL_BLOCK - 1) / 2
+  return np.interp(np.arange(n), centers, smooth)
+
+
+def finalize_loudness(data, sr, target_lufs, ceiling_db=TARGET_CEILING_DB):
+  """Mengejar target LUFS dengan true peak limiter.
+
+  Mengembalikan (audio, info) dengan info berisi angka hasil pengukuran.
+  """
+  ceiling = 10 ** (ceiling_db / 20.0)
+  initial_lufs = measure_lufs(data, sr)
+  if not math.isfinite(initial_lufs):
+    raise ValueError("Audio hening, loudness tidak bisa diukur.")
+
+  peak_env = true_peak_envelope(data)
+  first_gain_db = gain_db = target_lufs - initial_lufs
+  max_gain_db = first_gain_db + MAX_EXTRA_PUSH_DB
+
+  for _ in range(8):
+    gain = 10 ** (gain_db / 20.0)
+    curve = limiter_gain(peak_env * gain, ceiling, sr)
+    out = data * (gain * curve)[:, None]
+    final_lufs = measure_lufs(out, sr)
+    error = target_lufs - final_lufs
+    if abs(error) <= LUFS_TOLERANCE or gain_db >= max_gain_db:
+      break
+    # Makin keras limiter bekerja, makin besar dorongan yang diperlukan
+    gain_db = min(gain_db + error * 1.3, max_gain_db)
+
+  # Jaring pengaman: perubahan gain bisa menggeser true peak sedikit
+  peak = float(true_peak_envelope(out).max())
+  if peak > ceiling:
+    out *= ceiling / peak
+    peak = ceiling
+    final_lufs = measure_lufs(out, sr)
+
+  return out, {
+      "initial_lufs": initial_lufs,
+      "target_lufs": target_lufs,
+      "final_lufs": final_lufs,
+      "true_peak_db": 20 * math.log10(peak),
+      "max_reduction_db": abs(20 * math.log10(float(curve.min()))),
+  }
+
+
+# =====================================================================
+# ALUR MASTERING
+# =====================================================================
+def master_with_profile(target_path, profile, target_lufs):
+  """Mastering memakai preset profil."""
+  data, sr = load_audio(target_path)
+  out = apply_profile(data, profile)
+  if target_lufs is None:
+    target_lufs = float(profile["ref_lufs"])
+  out, info = finalize_loudness(out, sr, target_lufs)
+  return out, sr, info
+
+
+def master_with_reference(target_path, reference_path, target_lufs):
+  """Mastering memakai Matchering, lalu limiter milik aplikasi ini."""
+  with tempfile.TemporaryDirectory() as tmp_dir:
+    tmp_path = os.path.join(tmp_dir, "matched.wav")
+    mg.process(
+        target=target_path,
+        reference=reference_path,
+        # Float tanpa limiter/normalisasi: peak belum dipotong di tahap ini
+        results=[
+            mg.Result(
+                tmp_path, subtype="FLOAT", use_limiter=False, normalize=False
+            )
+        ],
+        config=mg.Config(internal_sample_rate=OUTPUT_SAMPLE_RATE),
+    )
+    data, sr = sf.read(tmp_path, always_2d=True)
+  check_audio(data, sr, os.path.basename(target_path))
+  if target_lufs is None:
+    target_lufs = measure_lufs(data, sr)  # sudah disamakan ke referensi
+  out, info = finalize_loudness(data, sr, target_lufs)
+  return out, sr, info
+
+
+# =====================================================================
+# GUI
+# =====================================================================
+def center_window(window, width, height):
+  """Memposisikan jendela tepat di tengah layar desktop."""
+  window.update_idletasks()
+  x = int((window.winfo_screenwidth() - width) / 2)
+  y = int((window.winfo_screenheight() - height) / 2)
+  window.geometry(f"{width}x{height}+{x}+{y}")
+
+
+def set_entry(entry, text):
+  entry.delete(0, "end")
+  if text:
+    entry.insert(0, text)
+
+
+def get_path(entry):
+  return entry.get().strip().strip('"')
 
 
 class AutoMasterApp(ctk.CTk):
 
   def __init__(self):
     super().__init__()
-    self.title("Eruha Auto Mastering (48kHz / 24-bit) v0.1")
-    center_window(self, 464, 552)
+    self.title(f"Eruha Auto Mastering (48kHz / 24-bit) v{APP_VERSION}")
+    center_window(self, 464, 680)
     self.resizable(True, True)
-    self.minsize(420, 500)
+    self.minsize(420, 640)
 
     os.makedirs(DEFAULT_OUTPUT_DIR, exist_ok=True)
     os.makedirs(PRESETS_DIR, exist_ok=True)
@@ -224,39 +478,107 @@ class AutoMasterApp(ctk.CTk):
     except Exception:
       pass
 
-    self.target_path = tk.StringVar()
-    self.ref_path = tk.StringVar()
-    self.output_file = tk.StringVar()
-    self.lufs_var = tk.StringVar(value="")
-    self.preset_var = tk.StringVar(value="-- Tidak pakai preset --")
+    self.preset_var = tk.StringVar(value=NO_PRESET)
     self.status_var = tk.StringVar(value="Siap memproses lagu.")
     self.last_output_path = None
     self.loaded_profile = None
+    self.auto_lufs_text = None  # LUFS yang diisi otomatis oleh preset
+    self.confirmed_output = None  # file yang sudah disetujui untuk ditimpa
 
     self._build_ui()
     self.refresh_presets()
 
+    # Worker tidak menyentuh Tk langsung, semuanya lewat antrean ini
+    self._ui_queue = queue.SimpleQueue()
+    self._poll_ui_queue()
+
+  # --- KOMUNIKASI THREAD ---
+  def _poll_ui_queue(self):
+    self.after(50, self._poll_ui_queue)
+    while True:
+      try:
+        func = self._ui_queue.get_nowait()
+      except queue.Empty:
+        return
+      func()
+
+  def post(self, func, *args):
+    """Menjalankan func(*args) di thread utama. Aman dari thread mana pun."""
+    self._ui_queue.put(lambda: func(*args))
+
+  def log(self, text):
+    self.post(self._append_log, text)
+
+  def set_status(self, text):
+    self.post(self.status_var.set, text)
+
+  def _append_log(self, text):
+    self.log_box.configure(state="normal")
+    self.log_box.insert("end", text + "\n")
+    self.log_box.see("end")
+    self.log_box.configure(state="disabled")
+
+  def _clear_log(self):
+    self.log_box.configure(state="normal")
+    self.log_box.delete("1.0", "end")
+    self.log_box.configure(state="disabled")
+
+  def _set_busy(self, busy, run_text="MEMPROSES..."):
+    state = "disabled" if busy else "normal"
+    self.btn_run.configure(
+        state=state, text=run_text if busy else "MULAI MASTERING"
+    )
+    self.btn_save_preset.configure(state=state)
+    self.preset_menu.configure(state=state)
+    self._update_delete_button(busy)
+    result_state = "normal" if not busy and self.last_output_path else "disabled"
+    self.btn_open_file.configure(state=result_state)
+    self.btn_open_folder.configure(state=result_state)
+    if busy:
+      self.progress.start()
+    else:
+      self.progress.stop()
+      self.progress.set(0)
+
+  def _update_delete_button(self, busy=False):
+    active = not busy and self.loaded_profile is not None
+    self.btn_delete_preset.configure(state="normal" if active else "disabled")
+
+  # --- TAMPILAN ---
+  def _build_file_row(self, parent, label, placeholder, command):
+    ctk.CTkLabel(
+        parent, text=label, font=ctk.CTkFont(size=12, weight="bold")
+    ).pack(anchor="w", padx=12, pady=(4, 2))
+    row = ctk.CTkFrame(parent, fg_color="transparent")
+    row.pack(fill="x", padx=12, pady=(0, 6))
+    # Tanpa textvariable: CustomTkinter menyembunyikan placeholder jika dipakai
+    entry = ctk.CTkEntry(row, height=28, placeholder_text=placeholder)
+    entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+    ctk.CTkButton(
+        row, text="Pilih", width=62, height=28, command=command
+    ).pack(side="right")
+    return entry
+
   def _build_ui(self):
     # Header
-    header = ctk.CTkLabel(
+    ctk.CTkLabel(
         self,
         text="ERUHA AUTO MASTERING",
         font=ctk.CTkFont(size=18, weight="bold"),
-    )
-    header.pack(pady=(12, 0))
-
-    sub = ctk.CTkLabel(
+    ).pack(pady=(12, 0))
+    ctk.CTkLabel(
         self,
-        text="48 kHz / 24-bit WAV  •  Ceiling -0.3 dB  •  v0.1",
+        text=(
+            f"48 kHz / 24-bit WAV  •  Ceiling {TARGET_CEILING_DB} dBTP  •"
+            f"  v{APP_VERSION}"
+        ),
         font=ctk.CTkFont(size=11),
         text_color="#9ca3af",
-    )
-    sub.pack(pady=(0, 8))
+    ).pack(pady=(0, 8))
 
     # --- Frame Preset Profil EQ ---
     preset_frame = ctk.CTkFrame(self, corner_radius=10)
     preset_frame.pack(padx=16, fill="x", pady=(0, 8))
-
     ctk.CTkLabel(
         preset_frame,
         text="Preset Profil (EQ, Stereo Width & Loudness)",
@@ -265,84 +587,52 @@ class AutoMasterApp(ctk.CTk):
 
     preset_row = ctk.CTkFrame(preset_frame, fg_color="transparent")
     preset_row.pack(fill="x", padx=12, pady=(0, 8))
-
     self.preset_menu = ctk.CTkOptionMenu(
         preset_row,
         height=28,
         variable=self.preset_var,
-        values=["-- Tidak pakai preset --"],
+        values=[NO_PRESET],
         command=self.load_preset,
     )
     self.preset_menu.pack(side="left", fill="x", expand=True, padx=(0, 6))
-
-    ctk.CTkButton(
+    self.btn_save_preset = ctk.CTkButton(
         preset_row,
-        text="Simpan Preset",
-        width=98,
+        text="Simpan",
+        width=68,
         height=28,
         font=ctk.CTkFont(size=12),
         command=self.save_preset,
-    ).pack(side="right")
+    )
+    self.btn_save_preset.pack(side="left", padx=(0, 4))
+    self.btn_delete_preset = ctk.CTkButton(
+        preset_row,
+        text="Hapus",
+        width=58,
+        height=28,
+        state="disabled",  # aktif hanya saat ada preset yang dipilih
+        fg_color="#7f1d1d",
+        hover_color="#991b1b",
+        font=ctk.CTkFont(size=12),
+        command=self.delete_preset,
+    )
+    self.btn_delete_preset.pack(side="left")
 
     # --- Frame Input ---
     frame = ctk.CTkFrame(self, corner_radius=10)
     frame.pack(padx=16, fill="x")
-
-    # Lagu Target
-    ctk.CTkLabel(
-        frame, text="Lagu Target", font=ctk.CTkFont(size=12, weight="bold")
-    ).pack(anchor="w", padx=12, pady=(8, 2))
-    row1 = ctk.CTkFrame(frame, fg_color="transparent")
-    row1.pack(fill="x", padx=12, pady=(0, 6))
-    ctk.CTkEntry(
-        row1,
-        height=28,
-        textvariable=self.target_path,
-        placeholder_text="Pilih file .wav / .mp3 / .flac...",
-    ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-    ctk.CTkButton(
-        row1, text="Pilih", width=62, height=28, command=self.pick_target
-    ).pack(side="right")
-
-    # Lagu Referensi
-    ctk.CTkLabel(
-        frame,
-        text="Lagu Referensi (Opsional jika pakai preset)",
-        font=ctk.CTkFont(size=12, weight="bold"),
-    ).pack(anchor="w", padx=12, pady=(2, 2))
-    row2 = ctk.CTkFrame(frame, fg_color="transparent")
-    row2.pack(fill="x", padx=12, pady=(0, 6))
-    ctk.CTkEntry(
-        row2,
-        height=28,
-        textvariable=self.ref_path,
-        placeholder_text="Pilih file referensi...",
-    ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-    ctk.CTkButton(
-        row2, text="Pilih", width=62, height=28, command=self.pick_ref
-    ).pack(side="right")
-
-    # Lokasi & Nama File Output
-    ctk.CTkLabel(
-        frame,
-        text="Lokasi & Nama File Hasil (Opsional)",
-        font=ctk.CTkFont(size=12, weight="bold"),
-    ).pack(anchor="w", padx=12, pady=(2, 2))
-    row_out = ctk.CTkFrame(frame, fg_color="transparent")
-    row_out.pack(fill="x", padx=12, pady=(0, 6))
-    ctk.CTkEntry(
-        row_out,
-        height=28,
-        textvariable=self.output_file,
-        placeholder_text="Default: Documents\\Eruha Auto Mastering\\Result",
-    ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-    ctk.CTkButton(
-        row_out,
-        text="Pilih",
-        width=62,
-        height=28,
-        command=self.pick_output_file,
-    ).pack(side="right")
+    self.target_entry = self._build_file_row(
+        frame, "Lagu Target", "Pilih file .wav / .mp3 / .flac...",
+        self.pick_target,
+    )
+    self.ref_entry = self._build_file_row(
+        frame, "Lagu Referensi (Opsional jika pakai preset)",
+        "Pilih file referensi...", self.pick_ref,
+    )
+    self.output_entry = self._build_file_row(
+        frame, "Lokasi & Nama File Hasil (Opsional)",
+        "Default: Documents/Eruha Auto Mastering/Result",
+        self.pick_output_file,
+    )
 
     # Target LUFS
     ctk.CTkLabel(
@@ -350,17 +640,14 @@ class AutoMasterApp(ctk.CTk):
         text="Target LUFS (Opsional)",
         font=ctk.CTkFont(size=12, weight="bold"),
     ).pack(anchor="w", padx=12, pady=(2, 2))
-    row3 = ctk.CTkFrame(frame, fg_color="transparent")
-    row3.pack(fill="x", padx=12, pady=(0, 10))
-    ctk.CTkEntry(
-        row3,
-        height=28,
-        textvariable=self.lufs_var,
-        width=90,
-        placeholder_text="misal: -8.5",
-    ).pack(side="left", padx=(0, 8))
+    lufs_row = ctk.CTkFrame(frame, fg_color="transparent")
+    lufs_row.pack(fill="x", padx=12, pady=(0, 10))
+    self.lufs_entry = ctk.CTkEntry(
+        lufs_row, height=28, width=90, placeholder_text="misal: -8.5"
+    )
+    self.lufs_entry.pack(side="left", padx=(0, 8))
     ctk.CTkLabel(
-        row3,
+        lufs_row,
         text="Kosongkan utk ikut referensi/preset",
         font=ctk.CTkFont(size=11),
         text_color="#9ca3af",
@@ -370,14 +657,12 @@ class AutoMasterApp(ctk.CTk):
     self.progress = ctk.CTkProgressBar(self, mode="indeterminate", height=6)
     self.progress.pack(padx=16, pady=(10, 4), fill="x")
     self.progress.set(0)
-
-    self.status_label = ctk.CTkLabel(
+    ctk.CTkLabel(
         self,
         textvariable=self.status_var,
         font=ctk.CTkFont(size=11),
         wraplength=420,
-    )
-    self.status_label.pack(pady=(0, 6))
+    ).pack(pady=(0, 6))
 
     # Tombol Start
     self.btn_run = ctk.CTkButton(
@@ -392,7 +677,6 @@ class AutoMasterApp(ctk.CTk):
     # Tombol Aksi Hasil
     result_row = ctk.CTkFrame(self, fg_color="transparent")
     result_row.pack(padx=16, pady=(8, 0), fill="x")
-
     self.btn_open_file = ctk.CTkButton(
         result_row,
         text="Buka File",
@@ -403,7 +687,6 @@ class AutoMasterApp(ctk.CTk):
         command=self.open_last_file,
     )
     self.btn_open_file.pack(side="left", fill="x", expand=True, padx=(0, 4))
-
     self.btn_open_folder = ctk.CTkButton(
         result_row,
         text="Buka Folder",
@@ -421,16 +704,44 @@ class AutoMasterApp(ctk.CTk):
     self.log_box.insert("end", "Log proses akan muncul di sini...\n")
     self.log_box.configure(state="disabled")
 
+  # --- INPUT LUFS ---
+  def _read_lufs(self):
+    """Mengembalikan (valid, nilai). Menampilkan peringatan jika salah."""
+    try:
+      return True, parse_lufs(self.lufs_entry.get())
+    except ValueError:
+      messagebox.showwarning(
+          "Input LUFS Salah",
+          f"Masukkan angka antara {LUFS_MIN:g} dan {LUFS_MAX:g}, misalnya -8"
+          " atau -14. Jangan lupa tanda minusnya.",
+      )
+      return False, None
+
   # --- FUNGSI PRESET PROFIL ---
   def refresh_presets(self):
     os.makedirs(PRESETS_DIR, exist_ok=True)
     files = sorted(
         f[:-5] for f in os.listdir(PRESETS_DIR) if f.lower().endswith(".json")
     )
-    values = ["-- Tidak pakai preset --"] + files
-    self.preset_menu.configure(values=values)
-    if self.preset_var.get() not in values:
-      self.preset_var.set("-- Tidak pakai preset --")
+    self.preset_menu.configure(values=[NO_PRESET] + files)
+
+  def _activate_profile(self, name, profile):
+    self.loaded_profile = profile
+    self.preset_var.set(name)
+    lufs = min(max(profile["ref_lufs"], LUFS_MIN), LUFS_MAX)
+    self.auto_lufs_text = f"{lufs:.1f}"
+    set_entry(self.lufs_entry, self.auto_lufs_text)
+    self._update_delete_button()
+
+  def _deactivate_profile(self):
+    self.loaded_profile = None
+    self.preset_var.set(NO_PRESET)
+    # Hapus LUFS bawaan preset, tapi pertahankan angka yang diketik pengguna
+    if self.lufs_entry.get().strip() == self.auto_lufs_text:
+      set_entry(self.lufs_entry, "")
+      self.focus_set()
+    self.auto_lufs_text = None
+    self._update_delete_button()
 
   def _ask_preset_name(self):
     result = {"value": None}
@@ -438,6 +749,8 @@ class AutoMasterApp(ctk.CTk):
     win.title("Simpan Preset")
     center_window(win, 340, 150)
     win.resizable(False, False)
+    win.transient(self)
+    win.wait_visibility()
     win.grab_set()
 
     ctk.CTkLabel(
@@ -445,7 +758,6 @@ class AutoMasterApp(ctk.CTk):
         text="Masukkan nama preset profil EQ:",
         font=ctk.CTkFont(size=12, weight="bold"),
     ).pack(pady=(18, 8))
-
     entry = ctk.CTkEntry(win, width=280, placeholder_text="misal: Pop Cerah")
     entry.pack(pady=(0, 14))
     entry.focus_set()
@@ -454,13 +766,9 @@ class AutoMasterApp(ctk.CTk):
       result["value"] = entry.get().strip()
       win.destroy()
 
-    def _cancel():
-      win.destroy()
-
     entry.bind("<Return>", _ok)
     btn_row = ctk.CTkFrame(win, fg_color="transparent")
     btn_row.pack(fill="x", padx=30)
-
     ctk.CTkButton(btn_row, text="Simpan", command=_ok).pack(
         side="left", fill="x", expand=True, padx=(0, 6)
     )
@@ -469,122 +777,156 @@ class AutoMasterApp(ctk.CTk):
         text="Batal",
         fg_color="#374151",
         hover_color="#4b5563",
-        command=_cancel,
+        command=win.destroy,
     ).pack(side="right", fill="x", expand=True, padx=(6, 0))
 
     self.wait_window(win)
     return result["value"]
 
   def save_preset(self):
-    ref = self.ref_path.get().strip().strip('"')
-    if not ref or not os.path.exists(ref):
+    ref = get_path(self.ref_entry)
+    if not os.path.isfile(ref):
       messagebox.showwarning(
           "Referensi Diperlukan",
           "Pilih file Lagu Referensi terlebih dahulu untuk mengekstrak kurva EQ"
           " & karakteristiknya ke preset.",
       )
       return
-
-    name = self._ask_preset_name()
-    if not name or not name.strip():
+    valid, custom_lufs = self._read_lufs()
+    if not valid:
       return
-    name = name.strip()
-    for ch in '<>:"/\\|?*':
-      name = name.replace(ch, "_")
+    # LUFS bawaan preset lain jangan ikut tersimpan ke preset baru
+    if self.lufs_entry.get().strip() == self.auto_lufs_text:
+      custom_lufs = None
+
+    name = sanitize_preset_name(self._ask_preset_name() or "")
+    if not name:
+      return
+    preset_path = os.path.join(PRESETS_DIR, f"{name}.json")
+    if os.path.exists(preset_path) and not messagebox.askyesno(
+        "Preset Sudah Ada", f"Preset '{name}' sudah ada. Timpa?"
+    ):
+      return
 
     self.set_status("Mengekstrak kurva EQ, stereo width & loudness...")
-    self.progress.start()
+    self._set_busy(True, "MENYIMPAN PRESET...")
+    threading.Thread(
+        target=self._preset_worker,
+        args=(ref, name, preset_path, custom_lufs),
+        daemon=True,
+    ).start()
 
-    def _extract_worker():
-      try:
-        profile = extract_reference_profile(ref)
-        lufs_str = self.lufs_var.get().strip().replace(",", ".")
-        if lufs_str:
-          try:
-            profile["ref_lufs"] = float(lufs_str)
-          except ValueError:
-            pass
+  def _preset_worker(self, ref, name, preset_path, custom_lufs):
+    try:
+      profile = extract_reference_profile(ref)
+      if custom_lufs is not None:
+        profile["ref_lufs"] = custom_lufs
+      os.makedirs(PRESETS_DIR, exist_ok=True)
+      tmp_path = preset_path + ".tmp"
+      with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(profile, f)
+      os.replace(tmp_path, preset_path)
+    except Exception as e:
+      self.post(self._on_failed, "Gagal Menyimpan Preset", str(e))
+      return
+    self.post(self._on_preset_saved, name, preset_path, profile)
 
-        os.makedirs(PRESETS_DIR, exist_ok=True)
-        preset_path = os.path.join(PRESETS_DIR, f"{name}.json")
-        with open(preset_path, "w", encoding="utf-8") as f:
-          json.dump(profile, f)
-
-        self.loaded_profile = profile
-        self.after(0, self.refresh_presets)
-        self.after(0, lambda: self.preset_var.set(name))
-        self.log(
-            f"[PRESET] Profil '{name}' disimpan (LUFS:"
-            f" {profile['ref_lufs']:.2f}, Width: {profile['width_ratio']:.2f})"
-        )
-        self.set_status(f"Preset '{name}' berhasil disimpan.")
-        self.after(
-            0,
-            lambda: messagebox.showinfo(
-                "Preset Disimpan",
-                f"Profil EQ & loudness '{name}' berhasil disimpan"
-                f" di:\n{preset_path}\n\n(File lagu referensi tidak lagi"
-                " diperlukan saat memakai preset ini.)",
-            ),
-        )
-      except Exception as e:
-        self.set_status("Gagal menyimpan preset.")
-        self.after(
-            0, lambda: messagebox.showerror("Gagal Menyimpan Preset", str(e))
-        )
-      finally:
-        self.after(0, self.progress.stop)
-        self.after(0, lambda: self.progress.set(0))
-
-    threading.Thread(target=_extract_worker, daemon=True).start()
+  def _on_preset_saved(self, name, preset_path, profile):
+    self.refresh_presets()
+    self._activate_profile(name, profile)
+    self._set_busy(False)
+    self.status_var.set(f"Preset '{name}' tersimpan dan sekarang aktif.")
+    self._append_log(
+        f"[PRESET] Profil '{name}' disimpan & aktif (LUFS:"
+        f" {profile['ref_lufs']:.2f}, Width: {profile['width_ratio']:.2f})"
+    )
+    messagebox.showinfo(
+        "Preset Disimpan",
+        f"Profil EQ & loudness '{name}' berhasil disimpan di:\n{preset_path}\n\n"
+        "(File lagu referensi tidak lagi diperlukan saat memakai preset ini.)",
+    )
 
   def load_preset(self, choice):
-    if choice == "-- Tidak pakai preset --":
-      self.loaded_profile = None
-      self.log("[PRESET] Dinonaktifkan (mode referensi file).")
+    if choice == NO_PRESET:
+      self._deactivate_profile()
+      self._append_log("[PRESET] Dinonaktifkan (mode referensi file).")
+      self.status_var.set("Preset nonaktif. Memakai file referensi.")
       return
 
-    preset_path = os.path.join(PRESETS_DIR, f"{choice}.json")
-    if not os.path.exists(preset_path):
+    try:
+      with open(
+          os.path.join(PRESETS_DIR, f"{choice}.json"), "r", encoding="utf-8"
+      ) as f:
+        profile = json.load(f)
+      validate_profile(profile)
+    except Exception as e:
+      self._deactivate_profile()
+      self.refresh_presets()
+      self.status_var.set("Preset gagal dimuat, tidak ada preset yang aktif.")
+      messagebox.showerror("Gagal Memuat Preset", str(e))
+      return
+
+    self._activate_profile(choice, profile)
+    self._append_log(
+        f"[PRESET] Profil '{choice}' dimuat (LUFS: {profile['ref_lufs']:.2f},"
+        f" Width: {profile['width_ratio']:.2f})"
+    )
+    if profile.get("version", 1) < PROFILE_VERSION:
+      self._append_log(
+          "[PRESET] Dibuat dengan versi lama. Sebaiknya simpan ulang dari lagu"
+          " referensinya agar treble lebih akurat."
+      )
+    self.status_var.set(f"Preset '{choice}' aktif (EQ & loudness siap dipakai).")
+
+  def delete_preset(self):
+    name = self.preset_var.get()
+    if name == NO_PRESET:
+      return
+    if not messagebox.askyesno(
+        "Hapus Preset",
+        f"Hapus preset '{name}' secara permanen?",
+        icon="warning",
+        default="no",
+    ):
       return
     try:
-      with open(preset_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-      if "mid_spectrum" not in data:
-        messagebox.showwarning(
-            "Preset Lama",
-            "Preset ini format lama. Simpan ulang dengan lagu referensi agar"
-            " kurva EQ ikut tersimpan.",
-        )
-        self.loaded_profile = None
-        return
-
-      self.loaded_profile = data
-      self.lufs_var.set(f"{data.get('ref_lufs', -14.0):.1f}")
-      self.log(
-          f"[PRESET] Profil '{choice}' dimuat (LUFS:"
-          f" {data.get('ref_lufs', 0):.2f}, Width:"
-          f" {data.get('width_ratio', 0):.2f})"
-      )
-      self.set_status(f"Preset '{choice}' aktif (EQ & loudness siap dipakai).")
-    except Exception as e:
-      messagebox.showerror("Gagal Memuat Preset", str(e))
+      os.remove(os.path.join(PRESETS_DIR, f"{name}.json"))
+    except FileNotFoundError:
+      pass  # sudah dihapus di luar aplikasi
+    except OSError as e:
+      messagebox.showerror("Gagal Menghapus Preset", str(e))
+      return
+    self._deactivate_profile()
+    self.refresh_presets()
+    self._append_log(f"[PRESET] Preset '{name}' dihapus.")
+    self.status_var.set(f"Preset '{name}' dihapus.")
 
   # --- FUNGSI BUKA HASIL ---
+  def _open_result(self, folder):
+    path = self.last_output_path
+    if not path or not os.path.exists(path):
+      messagebox.showwarning(
+          "File Tidak Ada", "File hasil sudah dipindahkan atau dihapus."
+      )
+      return
+    try:
+      open_path(os.path.dirname(os.path.abspath(path)) if folder else path)
+    except OSError as e:
+      messagebox.showerror("Gagal Membuka", str(e))
+
   def open_last_file(self):
-    if self.last_output_path and os.path.exists(self.last_output_path):
-      os.startfile(self.last_output_path)
+    self._open_result(folder=False)
 
   def open_last_folder(self):
-    if self.last_output_path and os.path.exists(self.last_output_path):
-      folder = os.path.dirname(os.path.abspath(self.last_output_path))
-      os.startfile(folder)
+    self._open_result(folder=True)
 
   def _show_done_dialog(self, output_path):
     win = ctk.CTkToplevel(self)
     win.title("Mastering Selesai")
     center_window(win, 420, 180)
     win.resizable(False, False)
+    win.transient(self)
+    win.wait_visibility()
     win.grab_set()
 
     ctk.CTkLabel(
@@ -592,7 +934,6 @@ class AutoMasterApp(ctk.CTk):
         text="Mastering Berhasil!",
         font=ctk.CTkFont(size=16, weight="bold"),
     ).pack(pady=(20, 6))
-
     ctk.CTkLabel(
         win,
         text=os.path.basename(output_path),
@@ -601,23 +942,24 @@ class AutoMasterApp(ctk.CTk):
         wraplength=380,
     ).pack(pady=(0, 18))
 
+    def _close_then(action):
+      win.destroy()
+      action()
+
     btn_row = ctk.CTkFrame(win, fg_color="transparent")
     btn_row.pack(fill="x", padx=24)
-
     ctk.CTkButton(
         btn_row,
         text="Buka",
-        command=lambda: [self.open_last_file(), win.destroy()],
+        command=lambda: _close_then(self.open_last_file),
     ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-
     ctk.CTkButton(
         btn_row,
         text="Buka Folder",
         fg_color="#374151",
         hover_color="#4b5563",
-        command=lambda: [self.open_last_folder(), win.destroy()],
+        command=lambda: _close_then(self.open_last_folder),
     ).pack(side="left", fill="x", expand=True, padx=(6, 6))
-
     ctk.CTkButton(
         btn_row,
         text="Tutup",
@@ -627,210 +969,159 @@ class AutoMasterApp(ctk.CTk):
         command=win.destroy,
     ).pack(side="right", padx=(6, 0))
 
-  # --- UTILITAS ---
-  def _build_default_filename(self, target_path, lufs_str):
-    base_name = (
-        os.path.splitext(os.path.basename(target_path))[0]
-        if target_path
-        else "output"
-    )
-    lufs_clean = lufs_str.strip().replace(",", ".")
-    if lufs_clean:
-      try:
-        lufs_val = float(lufs_clean)
-        return f"{base_name}_{lufs_val}LUFS.wav"
-      except ValueError:
-        pass
-    return f"{base_name}_mastered.wav"
-
-  def log(self, text):
-    def _append():
-      self.log_box.configure(state="normal")
-      self.log_box.insert("end", text + "\n")
-      self.log_box.see("end")
-      self.log_box.configure(state="disabled")
-
-    self.after(0, _append)
-
-  def set_status(self, text):
-    self.after(0, lambda: self.status_var.set(text))
-
+  # --- PILIH FILE ---
   def pick_target(self):
     path = filedialog.askopenfilename(
-        title="Pilih Lagu Target",
-        filetypes=[
-            ("Audio Files", "*.wav *.flac *.mp3 *.aac *.ogg *.m4a"),
-            ("All Files", "*.*"),
-        ],
+        title="Pilih Lagu Target", filetypes=AUDIO_FILETYPES
     )
     if path:
-      self.target_path.set(path)
+      set_entry(self.target_entry, path)
 
   def pick_ref(self):
     path = filedialog.askopenfilename(
-        title="Pilih Lagu Referensi",
-        filetypes=[
-            ("Audio Files", "*.wav *.flac *.mp3 *.aac *.ogg *.m4a"),
-            ("All Files", "*.*"),
-        ],
+        title="Pilih Lagu Referensi", filetypes=AUDIO_FILETYPES
     )
     if path:
-      self.ref_path.set(path)
+      set_entry(self.ref_entry, path)
+      if self.loaded_profile is not None:
+        self.status_var.set(
+            f"Preset '{self.preset_var.get()}' masih aktif. Pilih"
+            f" '{NO_PRESET}' jika ingin memakai file referensi ini."
+        )
+
+  @staticmethod
+  def _build_default_filename(target_path, lufs):
+    base = os.path.splitext(os.path.basename(target_path))[0] or "output"
+    suffix = "mastered" if lufs is None else f"{lufs:.1f}LUFS"
+    return f"{base}_{suffix}.wav"
 
   def pick_output_file(self):
     os.makedirs(DEFAULT_OUTPUT_DIR, exist_ok=True)
-    default_name = self._build_default_filename(
-        self.target_path.get().strip().strip('"'), self.lufs_var.get()
-    )
     path = filedialog.asksaveasfilename(
         title="Pilih Lokasi & Nama File Hasil",
         initialdir=DEFAULT_OUTPUT_DIR,
-        initialfile=default_name,
+        initialfile=self._build_default_filename(
+            get_path(self.target_entry), None
+        ),
         defaultextension=".wav",
         filetypes=[("WAV Audio", "*.wav")],
     )
     if path:
-      self.output_file.set(path)
+      set_entry(self.output_entry, path)
+      self.confirmed_output = path  # dialog sudah menanyakan soal menimpa
 
+  # --- PROSES MASTERING ---
   def start_mastering(self):
-    target = self.target_path.get().strip().strip('"')
-    ref = self.ref_path.get().strip().strip('"')
-    custom_out_file = self.output_file.get().strip().strip('"')
-    use_preset = self.loaded_profile is not None
+    target = get_path(self.target_entry)
+    ref = get_path(self.ref_entry)
+    custom_out = get_path(self.output_entry)
+    profile = self.loaded_profile
 
-    if not target or not os.path.exists(target):
-      messagebox.showwarning(
-          "File Kosong", "Pilih file Lagu Target yang valid."
-      )
+    if not os.path.isfile(target):
+      messagebox.showwarning("File Kosong", "Pilih file Lagu Target yang valid.")
       return
-    if not use_preset and (not ref or not os.path.exists(ref)):
+    if profile is None and not os.path.isfile(ref):
       messagebox.showwarning(
           "Referensi / Preset Kosong",
           "Pilih file Lagu Referensi atau aktifkan salah satu Preset Profil.",
       )
       return
+    valid, target_lufs = self._read_lufs()
+    if not valid:
+      return
 
-    lufs_str = self.lufs_var.get().strip().replace(",", ".")
-    target_lufs = None
-    if lufs_str:
-      try:
-        target_lufs = float(lufs_str)
-      except ValueError:
-        messagebox.showwarning(
-            "Input LUFS Salah", "Masukkan angka yang valid, misalnya -8 atau -14."
-        )
-        return
+    self._clear_log()
+    self._append_log(f"Target    : {os.path.basename(target)}")
+    if profile is not None:
+      self._append_log(f"Mode      : Preset Profil ({self.preset_var.get()})")
+      if ref:
+        self._append_log("Catatan   : file referensi diabaikan, preset aktif.")
+      self.status_var.set("Menerapkan profil EQ, stereo width & limiter...")
+    else:
+      self._append_log(f"Referensi : {os.path.basename(ref)}")
+      self.status_var.set("Menganalisis & melakukan reference mastering...")
 
-    self.btn_run.configure(state="disabled", text="MEMPROSES...")
-    self.btn_open_file.configure(state="disabled")
-    self.btn_open_folder.configure(state="disabled")
-    self.progress.start()
-    self.log_box.configure(state="normal")
-    self.log_box.delete("1.0", "end")
-    self.log_box.configure(state="disabled")
+    # Izin menimpa hanya berlaku untuk satu kali proses
+    overwrite = bool(custom_out) and custom_out == self.confirmed_output
+    self.confirmed_output = None
 
+    self._set_busy(True)
     threading.Thread(
         target=self._run_worker,
-        args=(target, ref, custom_out_file, target_lufs, self.loaded_profile),
+        args=(target, ref, custom_out, target_lufs, profile, overwrite),
         daemon=True,
     ).start()
 
-  def _run_worker(
-      self, target_path, reference_path, custom_out_file, target_lufs, profile
+  def _resolve_output_path(
+      self, custom_out, target, ref, requested_lufs, final_lufs, overwrite
   ):
+    """Menentukan path hasil. Nama default memakai LUFS akhir yang terukur."""
+    default_name = self._build_default_filename(
+        target, None if requested_lufs is None else final_lufs
+    )
+    if not custom_out:
+      path = os.path.join(DEFAULT_OUTPUT_DIR, default_name)
+    elif os.path.isdir(custom_out):
+      path = os.path.join(custom_out, default_name)
+    elif custom_out.lower().endswith(".wav"):
+      path = custom_out
+    else:
+      path = custom_out + ".wav"
+    path = os.path.abspath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # Jangan pernah menimpa lagu asli
+    if not overwrite or same_file(path, target) or same_file(path, ref):
+      path = get_unique_filepath(path)
+    return path
+
+  def _run_worker(self, target, ref, custom_out, target_lufs, profile, overwrite):
     try:
-      if custom_out_file:
-        if os.path.isdir(custom_out_file):
-          default_name = self._build_default_filename(
-              target_path, "" if target_lufs is None else str(target_lufs)
-          )
-          raw_output_path = os.path.join(custom_out_file, default_name)
-        else:
-          raw_output_path = (
-              custom_out_file
-              if custom_out_file.lower().endswith(".wav")
-              else custom_out_file + ".wav"
-          )
-        out_dir = os.path.dirname(os.path.abspath(raw_output_path))
-      else:
-        out_dir = DEFAULT_OUTPUT_DIR
-        default_name = self._build_default_filename(
-            target_path, "" if target_lufs is None else str(target_lufs)
-        )
-        raw_output_path = os.path.join(out_dir, default_name)
-
-      os.makedirs(out_dir, exist_ok=True)
-      output_path = get_unique_filepath(raw_output_path)
-
-      self.log(f"Target    : {os.path.basename(target_path)}")
-
       if profile is not None:
-        self.set_status("Menerapkan profil EQ, stereo width & LUFS dari preset...")
-        self.log(f"Mode      : Preset Profil ({self.preset_var.get()})")
-        init_lufs, used_lufs, final_lufs = apply_profile_mastering(
-            target_path, output_path, profile, target_lufs
-        )
-        self.log(f"LUFS awal : {init_lufs:.2f} LUFS")
-        self.log(f"Target    : {used_lufs:.2f} LUFS | Akhir: {final_lufs:.2f} LUFS")
+        out, sr, info = master_with_profile(target, profile, target_lufs)
       else:
-        self.set_status("Menganalisis & melakukan reference mastering...")
-        self.log(f"Referensi : {os.path.basename(reference_path)}")
-        config = mg.Config(internal_sample_rate=OUTPUT_SAMPLE_RATE)
-        mg.process(
-            target=target_path,
-            reference=reference_path,
-            results=[mg.pcm24(output_path)],
-            config=config,
+        out, sr, info = master_with_reference(target, ref, target_lufs)
+
+      self.log(f"LUFS awal : {info['initial_lufs']:.2f} LUFS")
+      self.log(
+          f"LUFS akhir: {info['final_lufs']:.2f} LUFS"
+          f" (target {info['target_lufs']:.2f})"
+      )
+      self.log(
+          f"True peak : {info['true_peak_db']:.2f} dBTP | Limiter maks:"
+          f" -{info['max_reduction_db']:.1f} dB"
+      )
+      if info["target_lufs"] - info["final_lufs"] > 0.5:
+        self.log(
+            "[INFO] Target LUFS terlalu keras untuk lagu ini, limiter sudah"
+            " mencapai batas aman."
         )
 
-        self.set_status("Menyesuaikan LUFS & ceiling -0.3 dB...")
-        data, sr = sf.read(output_path)
-        meter = pyln.Meter(sr)
-        current_lufs = meter.integrated_loudness(data)
-        self.log(f"LUFS awal : {current_lufs:.2f} LUFS")
-
-        if target_lufs is not None:
-          data = pyln.normalize.loudness(data, current_lufs, target_lufs)
-          self.log(f"Normalisasi ke : {target_lufs:.2f} LUFS")
-
-        ceiling_linear = 10 ** (TARGET_CEILING_DB / 20.0)
-        peak = np.max(np.abs(data))
-
-        if peak > ceiling_linear:
-          data = data * (ceiling_linear / peak)
-          final_lufs = meter.integrated_loudness(data)
-          self.log(
-              f"Peak dijaga di {TARGET_CEILING_DB} dB (LUFS akhir: {final_lufs:.2f})"
-          )
-        else:
-          self.log(f"Peak aman: {20 * np.log10(peak):.2f} dB")
-
-        sf.write(output_path, data, sr, subtype="PCM_24")
-
-      self.last_output_path = output_path
-      self.set_status(
-          f"Selesai! Disimpan sebagai: {os.path.basename(output_path)}"
+      output_path = self._resolve_output_path(
+          custom_out, target, ref, target_lufs, info["final_lufs"], overwrite
       )
-      self.log(f"Output: {output_path}")
-      self.after(0, lambda: self.btn_open_file.configure(state="normal"))
-      self.after(0, lambda: self.btn_open_folder.configure(state="normal"))
-      self.after(0, lambda: self._show_done_dialog(output_path))
-
+      write_wav_atomic(output_path, out, sr)
     except Exception as e:
-      self.set_status("Terjadi error saat memproses.")
-      self.log(f"[ERROR] {e}")
-      self.after(0, lambda: messagebox.showerror("Error", str(e)))
-    finally:
-      self.after(0, self.progress.stop)
-      self.after(0, lambda: self.progress.set(0))
-      self.after(
-          0,
-          lambda: self.btn_run.configure(
-              state="normal", text="MULAI MASTERING"
-          ),
-      )
+      self.post(self._on_failed, "Mastering Gagal", str(e))
+      return
+    self.post(self._on_mastering_done, output_path)
+
+  def _on_mastering_done(self, output_path):
+    self.last_output_path = output_path
+    self._set_busy(False)
+    self.status_var.set(
+        f"Selesai! Disimpan sebagai: {os.path.basename(output_path)}"
+    )
+    self._append_log(f"Output: {output_path}")
+    self._show_done_dialog(output_path)
+
+  def _on_failed(self, title, message):
+    self._set_busy(False)
+    self.status_var.set("Terjadi error saat memproses.")
+    self._append_log(f"[ERROR] {message}")
+    messagebox.showerror(title, message)
 
 
 if __name__ == "__main__":
-  app = AutoMasterApp()
-  app.mainloop()
+  ctk.set_appearance_mode("dark")
+  ctk.set_default_color_theme("blue")
+  AutoMasterApp().mainloop()

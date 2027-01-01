@@ -3,4 +3,5 @@ matchering
 pyloudnorm
 soundfile
 numpy
+scipy
 pyinstaller

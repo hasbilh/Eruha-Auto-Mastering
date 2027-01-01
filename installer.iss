@@ -1,6 +1,6 @@
 [Setup]
 AppName=Eruha Auto Mastering
-AppVersion=0.1
+AppVersion=0.2
 AppPublisher=Eruharecords
 AppPublisherURL=https://hasbilh.github.io
 AppSupportURL=https://hasbilh.github.io
@@ -11,7 +11,7 @@ DisableProgramGroupPage=yes
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\Eruha Auto Mastering.exe
 OutputDir=installer_output
-OutputBaseFilename=Eruha_Auto_Mastering_Setup_v0.1
+OutputBaseFilename=Eruha_Auto_Mastering_Setup_v0.2
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
@@ -25,6 +25,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "dist\Eruha Auto Mastering\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "presets\*.json"; DestDir: "{userdocs}\Eruha Auto Mastering\Presets"; Flags: onlyifdoesntexist uninsneveruninstall
 
 [Icons]
 Name: "{group}\Eruha Auto Mastering"; Filename: "{app}\Eruha Auto Mastering.exe"; IconFilename: "{app}\icon.ico"

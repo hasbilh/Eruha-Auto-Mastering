@@ -19,7 +19,7 @@ from scipy.ndimage import minimum_filter1d
 from scipy.signal import resample_poly
 
 # --- KONFIGURASI ---
-APP_VERSION = "0.1"
+APP_VERSION = "0.2"
 OUTPUT_SAMPLE_RATE = 48000
 TARGET_CEILING_DB = -0.3  # true peak (dBTP); -1.0 lebih aman untuk streaming
 FFT_SIZE = 4096
